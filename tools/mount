@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Optional PATH entry for shells that want the short mount syntax.
+# Never replace /sbin/mount. Forward unrelated requests unchanged.
+if [ "${1-}" = -t ] && [ "${2-}" = smbxfs ]; then
+    shift 2
+    exec /usr/local/bin/mount_smbxfs "$@"
+fi
+exec /sbin/mount "$@"

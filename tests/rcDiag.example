@@ -1,0 +1,24 @@
+#!/bin/sh
+# Disposable guest only. This script halts the VM after the test.
+# Sweep the BUILD32 request limit on a single mount. Keep each sysctl
+# immediately before its MANY record for diagnostic.py.
+
+export PATH=/bin:/sbin:/usr/bin:/rescue
+uname -a
+
+ifconfig vtnet0 inet 10.0.2.15/24 up
+sleep 1
+
+kldload /w32/smbxfs.ko || halt -p
+cat /lab-password |
+    /w32/mount_smbxfs -i -v 2.1 -p 1445 10.0.2.2 share lab /mnt || halt -p
+
+for n in 1024 512 256 128 128 256 512 1024 256 1024 128 512 512 128 1024 256; do
+    sysctl vfs.smbxfs.block_kib=$n
+    /four /mnt || break
+done
+sysctl vfs.smbxfs
+umount /mnt
+
+kldunload smbxfs && echo UNLOADED
+halt -p

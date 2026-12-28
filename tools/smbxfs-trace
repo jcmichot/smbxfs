@@ -1,0 +1,50 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Capture only structured records. Keep unrelated kernel messages out of
+# the saved report, including on machines that have been up for months.
+set -eu
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+umask 077
+mask=${1:-3}
+case "$mask" in
+    ''|*[!0-9]*|0*|????*) echo "Expected decimal mask 1..127" >&2; exit 2 ;;
+esac
+[ "$mask" -le 127 ] || exit 2
+key=vfs.smbxfs.debug
+old=$(sysctl -n "$key")
+lost=$(sysctl -n "${key}_dropped")
+dir=$(mktemp -d /var/tmp/smbxfs.XXXXXXXX)
+restore()
+{
+    # Leave a concurrent administrator's different setting intact.
+    if [ "$(sysctl -n "$key")" = "$mask" ]; then
+        sysctl "$key=$old" >/dev/null
+    fi
+}
+trap 'restore' EXIT
+trap 'exit 1' HUP INT TERM
+snapshot()
+{
+    dmesg -a | awk '/smbxfs_dbg ms=[0-9]+ mount=[0-9]+ d=[0-5] / {
+        sub(/^.*smbxfs_dbg /, "smbxfs_dbg ")
+        if ($0 ~ /^[a-z0-9_= -]+$/) print
+    }'
+}
+snapshot >"$dir/before"
+sysctl "$key=$mask" >/dev/null
+echo "Tracing all SMBXFS mounts. Reproduce the issue, then press Enter." >&2
+read -r answer || :
+restore
+trap - EXIT
+snapshot >"$dir/after"
+{
+    echo "FreeBSD $(uname -r) $(uname -m) mask=$mask"
+    echo "dropped_before=$lost dropped_after=$(sysctl -n "${key}_dropped")"
+    # Subtract earlier records by occurrence, even if the ring wrapped.
+    awk 'FILENAME == ARGV[1] {seen[$0]++; next}
+         seen[$0] > 0 {seen[$0]--; next}
+         {print}' "$dir/before" "$dir/after"
+} >"$dir/trace.txt"
+rm "$dir/before" "$dir/after"
+echo "$dir/trace.txt"

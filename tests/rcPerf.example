@@ -1,0 +1,36 @@
+#!/bin/sh
+# Disposable guest only. This script halts the VM after the test.
+# compare.py checks each guest's module order. Reset counters by unloading
+# between runs but keep them cumulative across the two dialects in a run.
+
+export PATH=/bin:/sbin:/usr/bin:/rescue
+uname -a
+
+ifconfig vtnet0 inet 10.0.2.15/24 up
+sleep 1
+
+case $(uname -r) in
+    14.5-*) order="32 33 33 32 32 33" ;;
+    15.2-*) order="33 32 32 33 33 32" ;;
+    *) halt -p ;;
+esac
+
+for w in $order; do
+    echo BUILD-$w
+    kldload /w$w/smbxfs.ko || break
+    for d in 2.1 3.1.1; do
+        echo SPEED-$d
+        cat /lab-password |
+            /w$w/mount_smbxfs -i -v "$d" -p 1445 10.0.2.2 share lab /mnt || break 2
+        # Preserve these paths and their order. server_counts.py groups
+        # filtered Samba events by the three successive filename families.
+        /rate /mnt/speed || break 2
+        /many /mnt || break 2
+        /cycle /mnt/cycle || break 2
+        sysctl vfs.smbxfs
+        umount /mnt || break 2
+    done
+    kldunload smbxfs || break
+    echo UNLOADED
+done
+halt -p

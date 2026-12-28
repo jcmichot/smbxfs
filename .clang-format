@@ -1,0 +1,25 @@
+# Use FreeBSD-style tabs and continuation lines. Several kernel headers and
+# .inc files depend on declarations provided by an earlier include.
+BasedOnStyle: WebKit
+UseTab: Always
+TabWidth: 8
+IndentWidth: 8
+ContinuationIndentWidth: 4
+ColumnLimit: 80
+PointerAlignment: Right
+DerivePointerAlignment: false
+BreakAfterReturnType: TopLevelDefinitions
+AllowShortFunctionsOnASingleLine: None
+AllowShortBlocksOnASingleLine: Never
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+BreakBeforeBinaryOperators: None
+BreakBeforeTernaryOperators: false
+BreakStringLiterals: false
+AlignAfterOpenBracket: DontAlign
+AlignOperands: DontAlign
+SeparateDefinitionBlocks: Always
+SortIncludes: Never
+ReflowComments: true
+SpaceBeforeParens: ControlStatements

@@ -1,0 +1,13 @@
+SMBXFS contributors
+===================
+
+Jean-Claude Michot initiated the project, specified the requirements and
+directed its development. This credit describes project leadership and
+does not assert sole authorship or exclusive rights over the generated code.
+
+OpenAI ChatGPT and Codex were used under human direction for research,
+technical analysis, implementation, testing, documentation and packaging.
+
+The existing project copyright notice remains in ../LICENSE. The authors and
+rights holders of third-party components are identified separately in
+THIRD_PARTY_NOTICES. No endorsement by those parties is implied.

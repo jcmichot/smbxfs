@@ -1,0 +1,47 @@
+#!/bin/sh
+# Disposable FreeBSD guest only. The test stops this VM when it finishes.
+# armv7-vm.sh substitutes the host's forwarded Samba port in this template.
+# Record the actual guest ABI before loading the module.
+
+export PATH=/rescue:/bin:/sbin:/usr/bin
+echo START
+uname -a
+uname -m -p
+sysctl hw.machine hw.machine_arch
+
+kldload /smbxfs.ko || halt -p
+sysctl vfs.smbxfs
+sysctl vfs.smbxfs.allowed_dialects=1.0,2.0.2,2.1,3.0,3.0.2,3.1.1
+if sysctl vfs.smbxfs.allowed_dialects=2.1,2.1; then
+    echo 'FAIL duplicate dialect accepted'
+fi
+
+ifconfig vtnet0 inet 10.0.2.15/24 up
+sleep 1
+sysctl vfs.smbxfs.block_kib=1024
+
+# Keep one module loaded across all dialects. The host validator checks
+# counter progression and requires DONE after every successful unmount.
+for d in 1.0 2.0.2 2.1 3.0 3.0.2 3.1.1; do
+    echo SMALL-$d
+    /xmount -i -v "$d" -p PORT 10.0.2.2 share lab /mnt < /lab-password || break
+    /ops /mnt/d$d || echo FAIL ops
+    /roundtrip /mnt/large$d || echo FAIL roundtrip
+    /locks /mnt/lock$d || echo FAIL locks
+    /edges /mnt/edge || echo FAIL edges
+    if [ "$d" = 3.1.1 ]; then
+        /shared /mnt/shared || echo FAIL shared
+    fi
+    sysctl vfs.smbxfs
+    umount /mnt || break
+    echo DONE-$d
+done
+
+if [ "$(sysctl -n vfs.smbxfs.compounds)" -gt 0 ]; then
+    echo 'PASS compound requests'
+else
+    echo 'FAIL no compound requests'
+fi
+
+kldunload smbxfs && echo UNLOADED
+halt -p

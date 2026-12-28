@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Build the kernel and user-space parts separately. Never pass user-space
+# OpenSSL headers or library paths to the kernel compiler.
+CC?=		cc
+CFLAGS?=	-O2
+OPENSSLINC?=	/usr/include
+OPENSSLLIB?=	/usr/lib
+WARNINGS=	-Wall -Wextra
+
+BUILD_HOST_OS!=	uname -s
+SMBXFS_VERSION!=	cat VERSION
+SHARED_SRC=	kmod/policy.c kmod/wire.c
+HELPER_SRC=	tools/mount_smbxfs.c tools/auth.c ${SHARED_SRC}
+HELPER_HDR=	VERSION tools/auth.h kmod/session.h kmod/x.h tools/nsmbrc.inc
+UNIT_TESTS=	tests/portable tests/credit tests/compound tests/ntlm_time tests/diagnostic tests/nsmbrc
+VM_TESTS=	tests/roundtrip tests/ops tests/locks tests/cache tests/bench \
+		tests/rate tests/edges tests/many tests/shared tests/cycle \
+		tests/refresh tests/four tests/recovery tests/projection tests/muxfault \
+		tests/poolbench tests/readpool tests/stripe tests/ahead
+
+.PHONY: all module helper check tests clean
+all: module helper
+
+module:
+	${MAKE} -C kmod all
+
+helper: tools/mount_smbxfs
+
+tools/mount_smbxfs: ${HELPER_SRC} ${HELPER_HDR}
+	${CC} ${CPPFLAGS} -I${OPENSSLINC} ${CFLAGS} ${WARNINGS} \
+	    -DSMBXFS_VERSION='"${SMBXFS_VERSION}"' -o $@ ${HELPER_SRC} ${LDFLAGS} -L${OPENSSLLIB} -lcrypto -lmd
+
+# The default checks need neither a network connection nor root privileges.
+.if "${BUILD_HOST_OS}" == "FreeBSD"
+check: tools/mount_smbxfs
+.endif
+check: ${UNIT_TESTS}
+	@set -e; for prog in ${UNIT_TESTS}; do ./$$prog; done
+.if "${BUILD_HOST_OS}" == "FreeBSD"
+	@sh tests/helper.sh
+.endif
+
+tests/portable: tests/portable.c ${SHARED_SRC} kmod/x.h
+	${CC} ${CPPFLAGS} -Ikmod ${CFLAGS} ${WARNINGS} -UNDEBUG \
+	    -o $@ tests/portable.c ${SHARED_SRC} ${LDFLAGS}
+
+tests/nsmbrc: tools/nsmbrc.inc
+tests/credit: kmod/credits.h kmod/session.h kmod/x.h
+tests/compound: kmod/session.h kmod/compound.h kmod/x.h
+tests/ntlm_time: kmod/ntlm_time.h kmod/x.h
+tests/diagnostic: kmod/diagnostic.h kmod/x.h
+
+# Build the destructive integration programs only on explicit request.
+# They are never installed or run by this Makefile.
+tests: check ${VM_TESTS}
+
+.for prog in tests/nsmbrc tests/credit tests/compound tests/ntlm_time tests/diagnostic ${VM_TESTS}
+${prog}: ${prog}.c
+	${CC} ${CPPFLAGS} -Ikmod ${CFLAGS} -Wall -UNDEBUG \
+	    -o $@ ${prog}.c ${LDFLAGS}
+.endfor
+
+clean:
+	${MAKE} -C kmod clean
+	rm -f tools/mount_smbxfs ${UNIT_TESTS} ${VM_TESTS}
+
+# Keep the optional mount wrapper out of the default command search path.
+PREFIX?=	/usr/local
+MANDIR?=	${PREFIX}/share/man
+KMODDIR?=	/boot/kernel
+INSTALL?=	/usr/bin/install
+
+.PHONY: install install-files
+.if !defined(NO_BUILD)
+install: all
+.endif
+install:
+	${MAKE} install-files
+
+# Also usable by packaging tools after a separate build.
+install-files:
+	${INSTALL} -d -m 755 ${DESTDIR}${KMODDIR} ${DESTDIR}${PREFIX}/bin \
+	    ${DESTDIR}${PREFIX}/libexec/smbxfs ${DESTDIR}${MANDIR}/man4 \
+	    ${DESTDIR}${MANDIR}/man8
+	${INSTALL} -m 555 kmod/smbxfs.ko ${DESTDIR}${KMODDIR}/
+	${INSTALL} -m 555 tools/mount_smbxfs tools/smbxfs-trace ${DESTDIR}${PREFIX}/bin/
+	${INSTALL} -m 555 tools/mount ${DESTDIR}${PREFIX}/libexec/smbxfs/
+	${INSTALL} -m 444 docs/smbxfs.4 ${DESTDIR}${MANDIR}/man4/
+	${INSTALL} -m 444 docs/mount_smbxfs.8 ${DESTDIR}${MANDIR}/man8/

@@ -1,0 +1,335 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Copyright (c) 2026, smbxfs contributors
+.\" All rights reserved.
+.\"
+.\" Redistribution and use in source and binary forms, with or without
+.\" modification, are permitted provided that the following conditions are met:
+.\"
+.\" 1. Redistributions of source code must retain the above copyright notice, this
+.\"    list of conditions and the following disclaimer.
+.\"
+.\" 2. Redistributions in binary form must reproduce the above copyright notice,
+.\"    this list of conditions and the following disclaimer in the documentation
+.\"    and/or other materials provided with the distribution.
+.\"
+.\" THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+.\" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+.\" IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+.\" DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+.\" FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+.\" DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+.\" SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+.\" CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+.\" OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+.\" OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+.\"
+.Dd December 28, 2026
+.Dt SMBXFS 4
+.Os
+.Sh NAME
+.Nm smbxfs
+.Nd SMB1, SMB2, and SMB3 client file system
+.Sh SYNOPSIS
+.Cm kldload smbxfs
+.Sh DESCRIPTION
+The
+.Nm
+kernel module implements all three SMB protocol families in one
+file system.
+Use it only in an isolated test system with a trusted server and
+disposable data.
+Build the module for the running kernel and architecture.
+Install the matching
+.Xr mount_smbxfs 8
+utility from the same source revision.
+.Pp
+Each mount uses one remote identity and one, two or four TCP connections.
+The utility imports a derived credential and exits after mounting.
+The kernel connects, negotiates a permitted dialect and authenticates.
+Access defaults to root only.
+The helper can project a local owner,
+group and public read permission.
+The server enforces the permissions of the remote account.
+.Ss Dialects
+The protocol protection for file operations depends on the selected dialect.
+.Bl -tag -width "3.0, 3.0.2"
+.It Cm 1.0
+Signed SMB1 using NT LM 0.12 over direct TCP.
+This legacy mode is allowed by default.
+There is no LAN Manager or NetBIOS session service support.
+.It Cm 2.0.2 , 2.1
+SMB2 with HMAC-SHA256 signing.
+File data is visible on the network.
+.It Cm 3.0 , 3.0.2
+SMB3 with AES-128-CCM encryption.
+.It Cm 3.1.1
+SMB3 with preauthentication integrity and encryption.
+The client prefers AES-128-GCM and also accepts AES-128-CCM.
+.El
+.Pp
+Use sign for AES-CMAC on SMB3 without confidentiality.
+Use seal to require SMB3 encryption.
+.Ss Request processing
+On a standard SMB2 or SMB3 mount, including automatic recovery, one receiver
+per connection matches replies to
+outstanding requests by message identifier.
+Reads and writes may overlap.
+The client commits progress to the caller in file offset order.
+A single unambiguous open can keep its server file identifier until close.
+For a unique read-only open, large reads can use independent handles on
+all sessions after the client verifies matching file indices.
+Each participating session counts one operation per distributed batch.
+Overlapping opens may require a separate identifier for each operation.
+.Pp
+The client limits outstanding requests by both queue depth and
+server-granted credits.
+With multi-credit support, each 64 KiB of a data request or fraction
+thereof consumes one credit.
+SMB 2.0.2 and connections without multi-credit support limit individual
+data requests to 64 KiB.
+The server can impose smaller limits.
+.Pp
+For selected metadata operations the client can combine
+.Dv CREATE ,
+an optional
+.Dv SET_INFO ,
+and
+.Dv CLOSE
+in one transmission.
+Each command requires its own slot and credit.
+When insufficient resources are available, the client can send the
+commands separately.
+A compound request has no rollback.
+An error in the final command can follow a successful mutation.
+.Pp
+Large signed SMB2 reads can be verified directly in received network
+buffers before the data is copied to the caller.
+For eligible SMB2 and SMB3 writes, the client copies the payload into
+private network buffers if the socket send buffer is large enough.
+Other transfers use contiguous staging buffers.
+.Pp
+SMB1 always uses serial requests.
+Some optional modes described in
+.Xr mount_smbxfs 8
+also serialize callers on the mount.
+In these modes a single SMB2 or SMB3 transfer can still issue a burst
+of up to eight requests of at most 128 KiB each.
+The multiplexing controls below do not change these burst limits.
+.Sh SYSCTL VARIABLES
+The following writable
+.Xr sysctl 8
+variables apply to all mounts.
+.Bl -tag -width indent
+.It Va vfs.smbxfs.log_mounts
+Set to 1 to log a line with the SMB dialect, mount number and local path after
+a mount, authenticated session replacement or unmount.
+The default is 1.
+This setting is independent of the debug mask.
+A failed connection also records the stage, NTSTATUS and local errno at
+.Dv LOG_NOTICE .
+The value
+.Li none
+means no usable NTSTATUS was received for that exchange.
+The marker
+.Li unverified
+indicates a failed signature check.
+These diagnostics share the error trace rate limit.
+Session recovery is enabled by default.
+To disable it, use
+.Fl N
+with
+.Xr mount_smbxfs 8 .
+.It Va vfs.smbxfs.reconnect_retries
+Extra connection attempts after the first immediate recovery attempt.
+The default is 15, with a range of 0 through 1000.
+.It Va vfs.smbxfs.reconnect_delay
+Initial wait in seconds, default 1, range 1 through 300.
+.It Va vfs.smbxfs.reconnect_max_delay
+Limit for each exponential wait, default 10 seconds, range 1 through 300.
+The kernel worker reads all three settings at the start of each outage.
+.It Va vfs.smbxfs.socket_timeout
+Send and receive timeouts on newly created sockets, default 15 seconds,
+range 1 through 3600.
+.It Va vfs.smbxfs.debug
+Global trace mask, initially zero.
+Add 1 for selected errors, 2 for mount events, 4 for protocol messages,
+8 for multiplexed credits, 16 for vnode I/O, 32 for compound sends
+and 64 for cache events.
+Use the installed command
+.Dq smbxfs-trace 15
+to collect a short transport trace as root.
+The read-only counter
+.Va vfs.smbxfs.debug_dropped
+records rate and contention losses.
+.It Va vfs.smbxfs.allowed_dialects
+Comma-separated list of permitted dialects.
+The initial value is
+.Ql 1.0,2.0.2,2.1,3.0,3.0.2,3.1.1 .
+A write replaces the entire list.
+Unknown versions, whitespace, duplicate versions, and empty entries
+are rejected with
+.Er EINVAL .
+Removing a dialect in use by an established or pending mount fails with
+.Er EBUSY .
+Reading the variable returns the list in protocol version order.
+.It Va vfs.smbxfs.depth
+Maximum outstanding request count per multiplexed connection.
+Valid values are 1 through 32.
+The default is 8.
+A reduction restricts new submissions while existing requests finish.
+.It Va vfs.smbxfs.readahead
+Enable asynchronous sequential reads on read-only SMB 2.1 and later
+mounts with verified read leases.
+The default is 1.
+Set to 0 to disable and reopen the file to compare behavior.
+A seek or lease break discards outstanding ranges.
+.It Va vfs.smbxfs.readahead_depth
+Default window depth per connection, from 1 to 8.
+The default is 4.
+One extra slot permits refill while copying a completed reply.
+.It Va vfs.smbxfs.readahead_kib
+Speculative READ size in KiB, from 64 to 1024 in steps of 64.
+The default is 256.
+Reopen files after changing size or depth.
+The mount options readahead_kib and readahead_depth independently override
+these defaults until unmount.
+The global payload reservation limit is 64 MiB.
+.It Va vfs.smbxfs.readahead_adaptive
+Use queue occupancy, credits and smoothed latency to select a connection.
+The default is 1.
+Set to 0 for round robin.
+.It Va vfs.smbxfs.block_kib
+Upper bound on a multiplexed data request in KiB.
+Valid values are multiples of 64 from 64 through 1024.
+The default is 1024.
+Available credits, server limits, contention, and the size of the
+application transfer can reduce the effective request size.
+.El
+.Pp
+The module also exports read-only statistics under
+.Va vfs.smbxfs .
+The lane0_io through lane3_io counters record stream operations by session
+index.
+These are module-wide unsigned counters and high-water marks.
+Counters can wrap and are reset when the module is reloaded.
+The names below omit the common prefix.
+.Bl -tag -width indent
+.It Va ahead_active , ahead_grants , ahead_misses
+Current windows, successful window setups and unavailable windows.
+.It Va ahead_requests , ahead_hits , ahead_drops
+Submitted requests, reads starting with queued data and discarded windows.
+.It Va ahead_reserved_kib , ahead_redirects , ahead_refills
+Payload reservations, changes from round robin, and early submissions.
+.It Va lane0_bytes , lane0_reads , lane0_total_us , lane0_latency_us
+Authenticated streaming READ bytes, nonempty replies, cumulative completion
+time and mean completion time in microseconds.
+The same fields exist for
+indices 1 through 3.
+Counts include unused speculative payloads.
+.It Va peak , readers_peak , meta_peak
+Peak outstanding requests, concurrent data operations, and concurrent
+private metadata requests, respectively.
+.It Va batches , small_io , recycled
+Multi-request windows, single-slot transfers, and submissions reusing
+a slot in a transfer window.
+.It Va multi_requests , throttled , adjusted
+Requests charged multiple credits, windows restricted by available
+credits, and windows adjusted for concurrent transfers.
+.It Va pending_count , reordered
+Interim replies and out-of-order completions.
+.It Va tx_busy , wait_switches , targeted
+Transmit lock contention events, voluntary context switches while
+waiting for replies, and replies waking a specific sleeping caller.
+.It Va compounds , compound_sets , compound_fallbacks
+Compound submissions, the subset with three commands, and requests
+split before submission for lack of slots or credits.
+.It Va cleanup_closes
+Cleanup close attempts after a failed compound close.
+.It Va live_opens , handover
+File identifiers installed for unambiguous opens and those passed
+directly from lookup or creation to open.
+.It Va live_reads , live_writes , live_fallbacks
+Reads and writes using an open file identifier and fallbacks caused
+by overlapping opens.
+.It Va io_allocs , reused_buffers , handoffs
+Buffer allocations, reuse of large buffers, and transfer of read
+buffers to waiting callers.
+.It Va rx_chains , mbuf_reads , mbuf_writes
+Socket buffer chains received, signed read replies verified on those
+chains, and writes sent from private buffer chains.
+.It Va mbuf_rx_kib , mbuf_tx_kib
+Whole KiB delivered from receive buffers or sent from private buffer chains.
+These counters exclude transfers through contiguous staging buffers.
+.It Va read_eof , pages
+Read completions reporting end of file and pages loaded for mappings.
+.It Va read_leases , invalidations , breaks_seen
+Read lease grants, read-ahead invalidations, and lease breaks
+observed by the multiplexed receiver.
+.It Va kept_hits , attr_hits , cache_hits
+Retained read handle reuse, attribute reuse, and validated read-ahead hits.
+.It Va delayed , flushes
+Staged writes and successfully flushed extents.
+.It Va gcm_sessions
+Mounts using AES-128-GCM.
+.It Va reconnects , durable_grants , durable_resumes
+Session replacements, durable handle grants, and successful durable
+handle reconnects.
+.It Va v2_grants , persistent_grants , persistent_resumes , persistent_skips
+SMB3 durable V2 grants, persistent grants, successful persistent recoveries
+and persistent preferences skipped on ineligible shares.
+.It Va durable_failures
+Failed durable reconnect attempts.
+The session may still recover while the original lock remains stale.
+.El
+.Sh EXAMPLES
+Load the installed module and inspect the policy and counter descriptions.
+.Bd -literal -offset indent
+kldload smbxfs
+sysctl vfs.smbxfs.allowed_dialects
+sysctl -d vfs.smbxfs
+.Ed
+.Pp
+Restrict new mounts to encrypted dialects and set the request limits.
+First unmount shares using a dialect that will be removed.
+.Bd -literal -offset indent
+sysctl vfs.smbxfs.allowed_dialects=3.0,3.0.2,3.1.1
+sysctl vfs.smbxfs.depth=8
+sysctl vfs.smbxfs.block_kib=1024
+.Ed
+.Pp
+Restore the default policy and negotiate automatically.
+.Bd -literal -offset indent
+mkdir -p /mnt/smbtest
+sysctl vfs.smbxfs.allowed_dialects=1.0,2.0.2,2.1,3.0,3.0.2,3.1.1
+mount_smbxfs server.example.org test tester /mnt/smbtest
+umount /mnt/smbtest
+.Ed
+.Sh SEE ALSO
+.Xr fcntl 2 ,
+.Xr statfs 2 ,
+.Xr kldload 8 ,
+.Xr kldunload 8 ,
+.Xr mount_smbxfs 8 ,
+.Xr sysctl 8 ,
+.Xr umount 8
+.Sh CAVEATS
+The client supports a subset of file system semantics.
+Ownership and mode bits are synthetic.
+The client queries server allocation units and free space for
+.Xr statfs 2 .
+File counts remain unknown and are reported as zero.
+The available count can reflect the remote account quota.
+Append writes and changes to ownership, permissions, or timestamps
+are unsupported.
+.Pp
+The client supports one nonblocking POSIX byte-range lock per mount,
+using
+.Dv SEEK_SET .
+Unlock the exact range or the entire file.
+Delayed writes disable locking.
+.Pp
+Some operations reopen files by path.
+A remote rename or replacement can change which object a path identifies.
+A disconnected operation is never replayed, and a failed write may have
+reached the server.

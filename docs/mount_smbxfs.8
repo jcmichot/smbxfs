@@ -1,0 +1,346 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Copyright (c) 2026, smbxfs contributors
+.\" All rights reserved.
+.\"
+.\" Redistribution and use in source and binary forms, with or without
+.\" modification, are permitted provided that the following conditions are met:
+.\"
+.\" 1. Redistributions of source code must retain the above copyright notice, this
+.\"    list of conditions and the following disclaimer.
+.\"
+.\" 2. Redistributions in binary form must reproduce the above copyright notice,
+.\"    this list of conditions and the following disclaimer in the documentation
+.\"    and/or other materials provided with the distribution.
+.\"
+.\" THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+.\" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+.\" IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+.\" DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+.\" FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+.\" DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+.\" SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+.\" CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+.\" OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+.\" OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+.\"
+.Dd December 28, 2026
+.Dt MOUNT_SMBXFS 8
+.Os
+.Sh NAME
+.Nm mount_smbxfs
+.Nd mount an SMB share using the smbxfs client
+.Sh SYNOPSIS
+.Nm
+.Fl h | Fl Fl help
+.Nm
+.Fl V | Fl Fl version
+.Nm
+.Op Fl aDFHiLMNPRWrw
+.Op Fl u Ar uid
+.Op Fl g Ar gid
+.Op Fl C Ar charset
+.Op Fl o Ar options
+.Op Fl p Ar port
+.Op Fl v Ar version
+.Ar host share user path
+.Nm
+.Op Ar options
+.Ar //user@host/share path
+.Sh DESCRIPTION
+With no arguments, print usage and examples to standard error and exit with status 1.
+Use
+.Fl h
+or
+.Fl Fl help
+to print the same text to standard output and exit successfully.
+Use
+.Fl V
+or
+.Fl Fl version
+to print the version of the helper and exit successfully.
+Both help and version work without root privileges or a loaded kernel module.
+The lowercase
+.Fl v
+selects the SMB dialect.
+.Pp
+The
+.Nm
+utility asks the kernel to connect to
+.Ar host
+over TCP, authenticate as
+.Ar user ,
+and mount the remote
+.Ar share
+on the existing local directory
+.Ar path .
+Run it as root after loading the matching
+.Xr smbxfs 4
+kernel module.
+Use this prototype only in an isolated test system with a trusted server
+and disposable data.
+.Pp
+Supply the server name or address and the share name as separate arguments.
+Neither may contain slashes or backslashes.
+The identity must be an ASCII account name or a quoted
+.Sq DOMAIN\euser
+name.
+The client uses NTLMv2 over SPNEGO.
+It does not support Kerberos or anonymous access.
+.Pp
+By default,
+.Nm
+checks the root account home for .nsmbrc and prompts on the terminal if no
+password matches.
+It passes the resolved endpoint and a reusable NTLMv2 key to the kernel via
+.Xr nmount 2 .
+The command exits after mounting.
+Recovery pins the address and dialect.
+Protect crash dumps.
+Remount to update the address or credential.
+All mounts use
+.Cm nosuid
+and
+.Cm noexec .
+Local access defaults to root only.
+.Pp
+The utility accepts the following options.
+.Bl -tag -width "Fl v Ar version"
+.It Fl a
+Allow everyone to list directories and read files under the remote account.
+.It Fl u Ar uid
+Set the numeric owner of every entry and grant owner access.
+.It Fl g Ar gid
+Set the numeric group and grant group read and directory traversal.
+.It Fl C Ar charset
+Use UTF-8 (default) or ISO-8859-1 for local filenames.
+.It Fl r
+Mount read-only.
+.It Fl w
+Mount read-write (default).
+.It Fl o Ar options
+Use connections=1 (default), connections=2 or connections=4.
+Multiple independent sessions require SMB2 or SMB3 and exclude lease, keep,
+mmap and delay.
+A unique read-only open can use multiple sessions for requests of at
+least 64 KiB per connection.
+Writes remain on the original session.
+Use sign for signed plaintext SMB2 or SMB3, or seal to require SMB3
+encryption.
+These options are mutually exclusive.
+SMB3 defaults to encryption.
+.Pp
+Use
+.Cm readahead_kib Ns = Ns Ar size
+for a READ size of 64 to 1024 KiB in steps of 64 and
+.Cm readahead_depth Ns = Ns Ar count
+for 1 to 8 requests per connection.
+Each override persists until unmount.
+Omitted values follow the corresponding
+.Va vfs.smbxfs
+sysctl at window creation (initially 256 KiB and 4 requests).
+Read-ahead requires a read-only mount and a read lease on SMB 2.1 or later.
+.Pp
+Accept public, uid=N, gid=N, charset=NAME, port=N, vers=VERSION,
+ro, rw, persistent, durable, recover, norecover, foreground, stdin, keep,
+lease, mmap and delay.
+.It Fl P
+Require SMB3 and enable recovery and durable V2.
+Prefer persistent handles when the server and share support them.
+Ordinary durable V2 is allowed when persistence is unavailable.
+Check the persistent_grants counter after locking.
+.It Fl D
+Request a durable SMB2 or SMB3 handle for the one supported byte-range lock.
+The server may decline the request.
+Use with
+.Fl R
+to attempt to recover that handle after a disconnect.
+If the lock cannot be recovered, subsequent operations using the stale
+lock may fail with
+.Er ESTALE .
+This option does not make ordinary opens durable.
+.It Fl H
+Reuse a read handle and its attributes for about 100 milliseconds
+when the server grants a read lease.
+An SMB ECHO precedes reuse to process outstanding lease breaks.
+This option requires the multiplexed SMB 2.1 or later path and takes
+precedence over
+.Fl L .
+Use it alone on stable, mostly read-only trees.
+It does not cache file contents.
+.It Fl i
+Bypass .nsmbrc and read one password line from standard input.
+Supply it through a protected file descriptor.
+Keep passwords out of command arguments and shell history.
+.It Fl L
+Request a read lease for a single read-ahead window per mount.
+The window holds at most 64 KiB.
+The client checks for a lease break with SMB ECHO before reusing data.
+This mode serializes callers when the server supports leasing
+with SMB 2.1 or later.
+.It Fl M
+Mount read-only and enable read-only
+.Xr mmap 2
+access to regular files.
+Use only when remote files remain immutable for the life of the mount.
+Remote changes can leave stale pages in memory.
+This option conflicts with
+.Fl W .
+.It Fl p Ar port
+Connect to the given TCP port or service.
+The default is 445.
+Changing the port does not enable NetBIOS session service.
+.It Fl F
+Compatibility alias for automatic recovery.
+The command still exits.
+.It Fl N
+Disable recovery and exit after mounting.
+This conflicts with persistent handles.
+The last of F, R and N wins.
+.It Fl R
+Enable automatic recovery (default).
+The kernel worker reconnects and authenticates on the same mount.
+During recovery, a failed TCP connection, negotiation send failure or
+disconnect before a
+negotiation reply permits up to 15 retries by default.
+The delay doubles from one second up to ten seconds by default.
+See the recovery sysctls in
+.Xr smbxfs 4 .
+Socket timeouts can extend the overall wait.
+An authentication rejection ends recovery immediately.
+The operation that encountered the failure is never replayed.
+A later open by name can refer to a different file.
+.It Fl v Ar version
+The default is
+.Cm auto .
+A numeric value requires exactly one dialect and disables fallback.
+Valid numeric values are
+.Cm 1.0 ,
+.Cm 2.0.2 ,
+.Cm 2.1 ,
+.Cm 3.0 ,
+.Cm 3.0.2 ,
+and
+.Cm 3.1.1 .
+Automatic negotiation offers all SMB2 and SMB3 versions permitted by
+.Va vfs.smbxfs.allowed_dialects .
+The server selects the highest common version.
+SMB1 is allowed by default and uses a separate request.
+An SMB1-only policy selects it directly.
+Otherwise the client may try SMB1 once on a fresh connection after
+an unsupported negotiation or immediate disconnect before a reply.
+An authentication failure never triggers a retry with a lower version.
+Session recovery preserves the original dialect.
+Use an explicit version if a lower dialect is unacceptable.
+.It Fl W
+Buffer small, contiguous, non-synchronous writes in one extent per mount,
+using an exclusive server open.
+Changing the extent, reading, closing, calling
+.Xr fsync 2 ,
+or unmounting triggers a flush.
+An error during a flush persists and can prevent a normal unmount.
+A forced unmount can discard buffered writes.
+This mode disables byte-range locking and conflicts with
+.Fl M .
+.El
+.Pp
+Recovery permits parallel SMB2 and SMB3 requests.
+The lock owner uses its range handle synchronously.
+An active lease window, delayed writes and mapping mode serialize callers.
+Use
+.Fl N
+with
+.Fl H
+for retained handles.
+See
+.Xr smbxfs 4
+for the request limits and protocol restrictions.
+.Sh FILES
+.Pa ~/.nsmbrc
+in the root account home directory must be a regular file owned by root
+with mode 0600 or 0400.
+Symbolic links are rejected.
+Passwords are stored in plaintext.
+Example with two entries:
+.Bd -literal -offset indent
+[192.0.2.1:EXAMPLE]
+password=replace-me
+[nas.example.org:backup]
+password=another-placeholder
+.Ed
+.Pp
+Host and login matching ignores case, including any domain prefix.
+For example,
+.Li [192.168.1.254:FREEBOX]
+matches the login
+.Li freebox .
+A domain-qualified login still requires the same domain.
+Passwords are case-sensitive.
+The share name is ignored.
+Spaces after the equals sign are significant.
+Use only one password per host and login across all matching sections.
+Duplicate passwords are rejected even when section names differ in case.
+The maximum file size is 1 MiB.
+.Sh EXIT STATUS
+.Ex -std
+.Sh DIAGNOSTICS
+If the kernel does not expose
+.Va vfs.smbxfs.allowed_dialects ,
+check the loaded module with
+.Cm kldstat -n smbxfs.ko .
+Load the matching module before retrying.
+This error occurs before the password prompt.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+mount_smbxfs -r -o readahead_kib=512,readahead_depth=3 //user@nas/share /mnt
+.Ed
+.Pp
+Use the base mount utility with an explicit helper.
+.Bd -literal -offset indent
+/sbin/mount -t smbxfs -o mountprog=/usr/local/bin/mount_smbxfs //lab@server/share /mnt
+.Ed
+.Pp
+Load the installed module and mount a test share with the default
+automatic dialect selection.
+.Bd -literal -offset indent
+kldload smbxfs
+mkdir -p /mnt/smbtest
+mount_smbxfs server.example.org test 'LAB\etester' /mnt/smbtest
+ls -la /mnt/smbtest
+umount /mnt/smbtest
+.Ed
+.Pp
+Mount an immutable share using SMB 3.0.2 and enable read-only mappings.
+.Bd -literal -offset indent
+mount_smbxfs -M -v 3.0.2 server.example.org iso tester /mnt/smbtest
+.Ed
+.Pp
+Unmount the share from a separate terminal if
+.Fl R
+is active.
+Unload the module after unmounting all its shares.
+.Bd -literal -offset indent
+umount /mnt/smbtest
+kldunload smbxfs
+.Ed
+.Sh SEE ALSO
+.Xr close 2 ,
+.Xr fsync 2 ,
+.Xr mmap 2 ,
+.Xr nmount 2 ,
+.Xr smbxfs 4 ,
+.Xr kldload 8 ,
+.Xr kldunload 8 ,
+.Xr sysctl 8 ,
+.Xr umount 8
+.Sh CAVEATS
+SMB1 and SMB2 sessions lack file data encryption.
+Use a dedicated test account.
+A transport failure can leave a remote write or rename in an unknown state.
+Check the server state before repeating an operation.
+Always check the return values of
+.Xr fsync 2
+and
+.Xr close 2 ,
+particularly with
+.Fl W .

@@ -1,0 +1,44 @@
+#!/bin/sh
+# Disposable guest only. This script halts the VM after the test.
+# Use the server configured for three credits. The second mount writes
+# the same file through a distinct session for the refresh test.
+
+export PATH=/bin:/sbin:/usr/bin:/rescue
+echo START
+uname -a
+
+kldload /smbxfs.ko || halt -p
+sysctl vfs.smbxfs
+sysctl vfs.smbxfs.allowed_dialects=1.0,2.0.2,2.1,3.0,3.0.2,3.1.1
+sysctl vfs.smbxfs.allowed_dialects=2.1,2.1
+
+ifconfig vtnet0 inet 10.0.2.15/24 up
+sleep 1
+sysctl vfs.smbxfs.block_kib=1024
+mount -t tmpfs tmpfs /tmp
+mkdir /tmp/peer
+
+for d in 2.0.2 2.1 3.0 3.0.2 3.1.1; do
+    echo SMALL-$d
+    cat /lab-password |
+        /xmount -i -v "$d" -p 1445 10.0.2.2 share lab /mnt || continue
+    /ops /mnt/mutation$d
+    /edges /mnt/edge
+    cat /lab-password |
+        /xmount -i -v "$d" -p 1445 10.0.2.2 share lab /tmp/peer || break
+    /refresh /mnt/grow /tmp/peer/grow
+    umount /tmp/peer || break
+    sysctl vfs.smbxfs
+    umount /mnt || break
+done
+
+# A depth of one forces separate metadata commands even if the server
+# has granted enough credits for a compound request.
+sysctl vfs.smbxfs.depth=1
+cat /lab-password | /xmount -i -v 2.1 -p 1445 10.0.2.2 share lab /mnt || halt -p
+/ops /mnt/fallback
+sysctl vfs.smbxfs
+umount /mnt || halt -p
+
+kldunload smbxfs && echo UNLOADED
+halt -p

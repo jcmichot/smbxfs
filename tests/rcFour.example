@@ -1,0 +1,33 @@
+#!/bin/sh
+# Six groups use all six orders. A group has two runs per loaded version.
+# Disposable guest only. This script halts the VM after the test.
+# Keep each release order on one line. four.py reads the sequence from
+# this file and checks that every permutation occurs exactly once.
+
+export PATH=/bin:/sbin:/usr/bin:/rescue
+uname -a
+
+ifconfig vtnet0 inet 10.0.2.15/24 up
+sleep 1
+
+case $(uname -r) in
+    14.5-*) order="31 32 33 33 32 31 32 33 31 31 33 32 33 31 32 32 31 33" ;;
+    15.2-*) order="33 31 32 32 31 33 32 33 31 31 33 32 31 32 33 33 32 31" ;;
+    *) halt -p ;;
+esac
+
+for w in $order; do
+    echo BUILD-$w
+    kldload /w$w/smbxfs.ko || break
+    # Both transfers share a session. The repeated files are removed by
+    # the workers before the second run.
+    cat /lab-password |
+        /w$w/mount_smbxfs -i -v 2.1 -p 1445 10.0.2.2 share lab /mnt || break
+    /four /mnt || break
+    /four /mnt || break
+    sysctl vfs.smbxfs
+    umount /mnt || break
+    kldunload smbxfs || break
+    echo UNLOADED
+done
+halt -p

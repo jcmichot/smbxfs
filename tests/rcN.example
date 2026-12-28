@@ -1,0 +1,85 @@
+#!/bin/sh
+# Disposable guest only. This script halts the VM after the test.
+# Build in tmpfs because the boot CD is read-only. Export both binaries
+# over the serial console before loading the module produced here.
+
+export PATH=/bin:/sbin:/usr/bin:/rescue
+echo START
+uname -a
+mount -t tmpfs tmpfs /tmp
+cp -R /src /tmp/
+cd /tmp/src
+make SRCTOP=/usr/src && echo NATIVE_OK || halt -p
+b64encode smbxfs.ko < kmod/smbxfs.ko
+b64encode mount_smbxfs < tools/mount_smbxfs
+
+kldload /tmp/src/kmod/smbxfs.ko && echo NATIVE_LOADED || halt -p
+sysctl vfs.smbxfs
+sysctl vfs.smbxfs.allowed_dialects=1.0,2.0.2,2.1,3.0,3.0.2,3.1.1
+sysctl vfs.smbxfs.allowed_dialects=2.1,2.1
+
+ifconfig vtnet0 inet 10.0.2.15/24 up
+sleep 1
+
+for d in 3.1.1 1.0 2.0.2 2.1 3.0 3.0.2; do
+    echo TEST-$d
+    cat /lab-password |
+        tools/mount_smbxfs -iL -v "$d" -p 1445 10.0.2.2 share lab /mnt || continue
+    # Removing an active dialect must fail with EBUSY.
+    if [ "$d" = 3.1.1 ]; then
+        sysctl vfs.smbxfs.allowed_dialects=2.1
+    fi
+    ls -a /mnt
+    /ops /mnt/d$d-$(uname -r)
+    cat /mnt/test.txt
+    /roundtrip /mnt/large$d-$(uname -r)
+    /locks /mnt/lock$d-$(uname -r)
+    umount /mnt || break
+    echo DONE-$d
+done
+
+# Write through the deferred mode and verify on a separate read-only
+# mapping mount. Both mounts refer to the same remote file.
+cat /lab-password | tools/mount_smbxfs -iW -p 1445 10.0.2.2 share lab /mnt
+/cache write /mnt/vmtest-$(uname -r)
+umount /mnt
+cat /lab-password | tools/mount_smbxfs -iM -p 1445 10.0.2.2 share lab /mnt
+/cache read /mnt/vmtest-$(uname -r)
+sysctl vfs.smbxfs
+umount /mnt
+
+# The next two writes are intentionally invalid. Then lower the depth
+# to exercise slot reuse as the transfer exceeds the available window.
+sysctl vfs.smbxfs.depth=0
+sysctl vfs.smbxfs.block_kib=65
+sysctl vfs.smbxfs.depth=2
+sysctl vfs.smbxfs.block_kib=1024
+cat /lab-password | tools/mount_smbxfs -iH -p 1445 10.0.2.2 share lab /mnt
+/roundtrip /mnt/kept
+mkdir /tmp/peer
+cat /lab-password | tools/mount_smbxfs -i -p 1445 10.0.2.2 share lab /tmp/peer
+
+# Write through the second session to trigger a lease break on the first.
+/shared /mnt/cross /tmp/peer/cross
+umount /tmp/peer
+/edges /mnt/boundary
+sysctl vfs.smbxfs.block_kib=128
+/edges /mnt/refill
+sysctl vfs.smbxfs
+umount /mnt
+
+# Return to the normal request depth for the two default-mode mounts.
+sysctl vfs.smbxfs.depth=8
+for d in 2.1 3.1.1; do
+    cat /lab-password |
+        tools/mount_smbxfs -i -v "$d" -p 1445 10.0.2.2 share lab /mnt || continue
+    /shared /mnt/shared$d
+    /ops /mnt/live$d
+    /roundtrip /mnt/rt$d
+    /locks /mnt/locklive$d
+    sysctl vfs.smbxfs
+    umount /mnt
+done
+
+kldunload smbxfs && echo UNLOADED
+halt -p
