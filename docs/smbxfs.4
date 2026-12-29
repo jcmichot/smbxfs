@@ -278,6 +278,14 @@ handle reconnects.
 .It Va v2_grants , persistent_grants , persistent_resumes , persistent_skips
 SMB3 durable V2 grants, persistent grants, successful persistent recoveries
 and persistent preferences skipped on ineligible shares.
+.It Va max_locks
+Global limit on tracked ranges and pending reservations.
+The default is 4096.
+A split can require an extra slot.
+.It Va locks_active , locks_peak , locks_waiting
+Tracked ranges including stale entries, peak ranges and sleeping requests.
+.It Va locks_conflicts , locks_recovered , locks_lost
+Contended acquisitions, resumed ranges and lost ranges since module load.
 .It Va durable_failures
 Failed durable reconnect attempts.
 The session may still recover while the original lock remains stale.
@@ -323,10 +331,16 @@ The available count can reflect the remote account quota.
 Append writes and changes to ownership, permissions, or timestamps
 are unsupported.
 .Pp
-The client supports one nonblocking POSIX byte-range lock per mount,
-using
-.Dv SEEK_SET .
-Unlock the exact range or the entire file.
+Multiple regular files can hold shared and exclusive byte ranges.
+Use F_SETLK, F_SETLKW or F_GETLK with SEEK_SET, SEEK_CUR or SEEK_END.
+The client samples remote file size once per SEEK_END call.
+A blocked request retains its absolute range while waiting.
+A later SEEK_END unlock computes a new position from the current size.
+Whole-file flock locks follow the open file description.
+Waits are interruptible and remote releases are polled.
+Remote F_GETLK probes briefly acquire a lock when possible.
+A remote conflict reports PID -1 and an approximate range and type.
+Partial unlocks and conversions can expose an unlocked interval to peers.
 Delayed writes disable locking.
 .Pp
 Some operations reopen files by path.

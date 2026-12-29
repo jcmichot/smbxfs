@@ -296,3 +296,82 @@ Use tests/rate for one file at each size, tests/four for repeated
 four-process transfers and tests/many for the load sweep. The whole-file
 test reopens before reading. The multi-process tests use one descriptor
 per file across both barriers. All reported write intervals include fsync.
+
+## Multiple lock owners
+
+Build with `make tests`. Use two independent writable mounts of the same
+disposable Samba share. Do not select delayed writes. The last pathname
+must refer to the first file through the second mount.
+
+~~~sh
+tests/multilock /mnt/a /mnt/b /mnt2/a
+sysctl vfs.smbxfs.locks_active vfs.smbxfs.locks_peak
+~~~
+
+The test changes file contents. It checks disjoint ranges, a partial
+unlock, server conflicts, GETLK, blocking acquisition, simultaneous
+readers, conversion, exit, duplicated descriptors and flock. A successful
+isolated run leaves locks_active at zero. The optional fourth argument
+`limit` runs the admission test instead and requires max_locks set to 1
+by the isolated guest harness. Restore the original limit afterwards.
+
+The VM-only `tests/lockcut` takes two new paths and the decimal control
+port of a TCP interruption relay at the QEMU host address. Mount through
+that relay with -D and recovery enabled. Require two resumed handles,
+the original markers on both descriptors and two successful unlocks.
+
+## End-relative locks and applications
+
+Use an isolated, writable test share. Mount it twice on the same client
+at /mnt and /mnt2. Both mount points must expose the same files through
+independent SMB sessions. Disable delayed writes and use fresh filenames.
+These tests create and change files.
+
+~~~sh
+make tests
+tests/endlock /mnt/eof.bin /mnt2/eof.bin
+tests/lockrate /mnt/rate.bin SET
+tests/lockrate /mnt/rate.bin END
+~~~
+
+The EOF test checks a remote size update, negative offsets and lengths,
+beyond-EOF locks, invalid positions, overflow, a conflict on another mount
+and a blocking waiter while the file grows. The rate probe creates an
+eight-byte file if absent. For a fair comparison, start with a new file.
+Each invocation warms up once and times 32 lock/unlock pairs. Use SET
+and END on the same file with no other users.
+
+### SQLite rollback journal
+
+Install SQLite development headers and the library separately. The optional
+target uses /usr/local by default. Override SQLITE_PREFIX if needed.
+
+~~~sh
+make tests/sqltest
+tests/sqltest /mnt/new-test.db /mnt2/new-test.db
+~~~
+
+Run the executable with a path, as shown, so the contender can exec it.
+The test requires a new database. It checks eight transactions with DELETE
+journaling and synchronous=FULL. While one transaction has an uncommitted
+insert, another process on the other mount must see only committed rows
+and receive SQLITE_BUSY for BEGIN IMMEDIATE. The first process rolls back,
+reopens the database through the other mount, commits a new row and checks
+the sum and PRAGMA integrity_check on the original mount.
+
+The harness exercises the SQLite library through its normal Unix VFS.
+It does not test WAL, simultaneous hosts, crashes or storage durability
+after loss of power. The test target links SQLite only into the probe.
+
+### FreeBSD lockf
+
+In one terminal, run the holder. In another, run the second command
+during the hold, then repeat it after the holder exits.
+
+~~~sh
+lockf -k -t 0 /mnt/test.lock /bin/sleep 15
+lockf -k -t 0 /mnt2/test.lock /bin/echo acquired
+~~~
+
+The second command should fail with exit status 75 during the hold and
+succeed afterwards. Keep the lock file in place for both attempts.

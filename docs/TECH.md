@@ -194,8 +194,62 @@ A failed pool member recovers independently. The client does not transfer
 its handles to a healthy member or remove it from the pool. A permanent
 failure can require a remount.
 
-The client supports one nonblocking POSIX byte-range lock per mount,
-relative to `SEEK_SET`. Unlock the exact range or the entire file.
+### Ownership and range updates
+
+The primary session owns a list keyed by vnode, lock family and owner.
+FreeBSD supplies the process leader for POSIX locks and a file description
+for flock. Each entry holds one SMB FileId and an ordered list of half-open
+ranges. Independent owners can hold overlapping shared ranges. Operations
+on unrelated files no longer compete for a single holder slot.
+
+The mount sx serializes changes. Each acquisition checks for local
+conflicts before submitting an immediate SMB lock. A blocking caller
+drops the sx and vnode lock before sleeping. Local changes wake waiters.
+Timed retries (about 200 ms) also observe releases by other clients.
+The wait is interruptible. There is no fairness or deadlock guarantee.
+
+SMB requires exact unlocks. A split or conversion releases intersecting
+records and acquires the replacement fragments on the same handle.
+A global atomic admission budget covers any extra fragments. If a
+replacement fails the client attempts to restore the previous ranges.
+A failed rollback invalidates the owner. Other clients can acquire a
+range during the gap, even if restoration succeeds. Applications requiring
+atomic range conversion must avoid this sequence.
+
+For a local conflict, `F_GETLK` reports the recorded type and range and,
+for POSIX locks, the PID. SMB lacks an equivalent query. The client
+temporarily tries a nonblocking lock on a separate handle for intervals
+outside its own locks and releases it immediately on success. A remote
+conflict reports PID -1, the probed interval and a conservative write
+lock type. A probe can briefly contend with other clients and may require
+write access. It cannot identify the remote owner.
+
+Vnode I/O does not carry the originating descriptor. For flock the client
+checks whether the current process holds a descriptor referencing the
+owning file description. This does not distinguish simultaneous reads or
+writes through different descriptors in that same process. POSIX and
+flock owners share the server's conflict rules.
+
+### End-relative ranges
+
+For `SEEK_END`, the client obtains the size through a fresh metadata
+request on the primary session. It resolves the offset once before the
+blocking retry loop. This adds a network operation for queries, locks
+and unlocks relative to EOF. It does not add an EOF query for
+`SEEK_SET` or `SEEK_CUR`. Negative absolute positions fail with
+`EINVAL`. An unrepresentable signed offset or end fails with `EOVERFLOW`.
+
+The size lookup uses the vnode path. A remote rename, replacement or
+truncate can race with the subsequent lock request. The server sees
+absolute byte ranges. It does not move an existing lock as EOF changes.
+
+### Recovery of lock handles
+
+Each owner retains its own grant and generation. Recovery attempts each
+durable handoff independently and never reacquires a lost lock by path.
+A stale owner remains visible until cleanup. Unlock or close removes its
+claim. The recovery counters count ranges, while durable grant counters
+count handles.
 
 - `-D` requests a durable handle for the lock. The server can decline.
   Recovery of the lock requires session recovery. A stale lock can

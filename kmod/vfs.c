@@ -22,6 +22,7 @@
 #include <sys/namei.h>
 #include <sys/dirent.h>
 #include <sys/file.h>
+#include <sys/filedesc.h>
 #include <sys/capsicum.h>
 #include <sys/socket.h>
 #include <sys/socketvar.h>
@@ -53,19 +54,25 @@ MTX_SYSINIT(smbx_policy, &policy_lock, "smbx policy", MTX_DEF);
 static unsigned allowed = 63, active[6];
 static struct vop_vector x_ops;
 
-/*
- * The owner and range refer to a single remote open. The generation
- * distinguishes the current session from a disconnected one even if the server
- * recycles a FileId.
- */
+/* Half-open ranges are kept in the exact units submitted to SMB.
+ * One remote open per vnode and owner keeps locked I/O on the same FileId. */
+struct xregion {
+	struct xregion *next;
+	uint64_t start, end;
+	bool exclusive;
+};
+
 struct xlock {
+	struct xlock *next;
+	struct xregion *ranges;
+	struct vnode *vp;
+	void *owner; /* POSIX process leader or flock file description */
+	pid_t pid;
 	uint8_t guid[16];
-	bool persistent;
 	struct xhandle file;
 	char path[MAXPATHLEN];
-	void *owner;
-	uint64_t start, length, generation;
-	bool exclusive, durable;
+	uint64_t generation;
+	bool flock, writable, persistent, durable, lost;
 };
 
 /*
@@ -111,7 +118,7 @@ struct xmount {
 	char log_path[MNAMELEN]; /* Local mount point, never an SMB filename. */
 	struct xs_mux *mux;
 	struct dirty_extent *dirty;
-	struct xlock held;
+	struct xlock *locks;
 	struct sx lock;
 	/* Order: mount lock, session gate, transmit lock, queue mutex.
 	 * Private RPCs need only a shared gate. Never acquire the mount
@@ -386,6 +393,7 @@ data_peer(struct xmount *m)
 #include "live.inc"
 #include "retained.inc"
 #include "cache.inc"
+static int metadata(struct xmount *, const char *, struct xhandle *, int);
 #include "locks.inc"
 
 /*
@@ -525,6 +533,11 @@ x_reclaim(struct vop_reclaim_args *ap)
 	vnode_destroy_vobject(vp);
 	if (vp->v_data) {
 		struct xmount *m = vp->v_mount->mnt_data;
+		if (m) {
+			sx_xlock(&m->lock);
+			discard_locks(m, vp);
+			sx_xunlock(&m->lock);
+		}
 		if (m && (m->mode & XS_KEEP)) {
 			sx_xlock(&m->lock);
 			forget_handle(m, vp->v_data);
@@ -830,7 +843,7 @@ data_io(struct vnode *vp, struct uio *u, bool wr)
 	sx_xlock(&m->lock);
 	if ((e = flush_extent(m)))
 		goto done;
-	if (!wr && !m->held.owner && m->valid &&
+	if (!wr && !m->locks && m->valid &&
 	    !strcmp(node->path, m->cached_path) &&
 	    (uint64_t)u->uio_offset >= m->offset &&
 	    (uint64_t)u->uio_offset - m->offset < m->valid) {
@@ -853,8 +866,7 @@ data_io(struct vnode *vp, struct uio *u, bool wr)
 		}
 	}
 	drop_window(m);
-	bool held = m->held.owner == curproc->p_leader &&
-	    !strcmp(node->path, m->held.path);
+	struct xlock *held = io_lock(m, vp, wr);
 	/*
 	 * Borrow the active handle across the unlocked operation. With
 	 * overlapping opens the vnode no longer identifies a unique handle, so
@@ -896,7 +908,7 @@ data_io(struct vnode *vp, struct uio *u, bool wr)
 		return e ? e : ce;
 	}
 	if (m->mux && !held) {
-		bool cache = !wr && (m->mode & XS_KEEP) && !m->held.owner;
+		bool cache = !wr && (m->mode & XS_KEEP) && !m->locks;
 		bool reuse = cache && fresh(m, node);
 		if (!reuse)
 			forget_handle(m, node);
@@ -945,11 +957,11 @@ data_io(struct vnode *vp, struct uio *u, bool wr)
 	 * pathname after a failed reconnect.
 	 */
 	if (held) {
-		if (m->held.generation != m->generation) {
+		if (held->lost || held->generation != m->generation) {
 			e = ESTALE;
 			goto done;
 		}
-		f = m->held.file;
+		f = held->file;
 		e = 0;
 	} else
 		e = remote_open(m, node->path, &f, wr ? 0x82 : 0x81, 1);
@@ -1001,8 +1013,8 @@ data_io(struct vnode *vp, struct uio *u, bool wr)
 		}
 		if (wr) {
 			advance_write(u, n);
-			if (held && (uint64_t)u->uio_offset > m->held.file.size)
-				m->held.file.size = u->uio_offset;
+			if (held && (uint64_t)u->uio_offset > held->file.size)
+				held->file.size = u->uio_offset;
 		} else {
 			if (m->cached_path[0]) {
 				memcpy(m->block, m->body + start, n);
@@ -1114,20 +1126,8 @@ install_session(struct xmount *old, struct xmount *m)
 			if (!e && old->mux)
 				e = mux_restart(old);
 			old->dead = (e != 0);
-			if (!e && old->held.owner && old->held.durable) {
-				/* A failed DHnC leaves the old generation
-				 * stale. */
-				int resume = lock_open(old, &old->held, true);
-				if (resume) {
-					/* Never revive a lock after reporting
-					 * its loss. */
-					old->held.durable = false;
-					atomic_add_int(&durable_failures, 1);
-					mount_event(
-					    old, "durable-lost", resume);
-				} else
-					mount_event(old, "durable-resumed", 0);
-			}
+			if (!e)
+				resume_locks(old);
 			if (!e)
 				atomic_add_int(&reconnects, 1);
 		}
@@ -1221,6 +1221,7 @@ release_mount(struct xmount *m)
 	while (r->running)
 		cv_wait(&r->event, &r->lock);
 	mtx_unlock(&r->lock);
+	discard_locks(m, NULL);
 	if (m->mux)
 		mux_stop(m->mux);
 	release_crypto(m);

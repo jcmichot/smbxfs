@@ -18,6 +18,7 @@ mkdir -p "$5"
 out=$(realpath "$5")
 root=$(cd "$(dirname "$0")/.." && pwd)
 k=$root/kmod
+version=$(cat "$root/VERSION")
 
 obj=$(mktemp -d)
 trap 'rm -rf "$obj"' EXIT
@@ -105,7 +106,7 @@ fi
 # The u- prefix prevents kernel objects from entering the helper link.
 for src in $root/tools/*.c $k/wire.c $k/policy.c; do
     clang-19 -target $target --sysroot=$d -Wall -Werror -O2 \
-        -c $src -o u-$(basename $src).o
+        -DSMBXFS_VERSION=\"$version\" -c $src -o u-$(basename $src).o
 done
 
 # The first argument names the executable. Place target startup objects

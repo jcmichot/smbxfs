@@ -1,4 +1,4 @@
-# SMBxFS 1.1.10 operator guide
+# SMBxFS 1.1.13 operator guide
 
 SMBxFS mounts a remote share on FreeBSD. One kernel module, `smbxfs.ko`,
 negotiates SMB1, SMB2 and SMB3 and authenticates with SPNEGO/NTLMv2.
@@ -13,7 +13,7 @@ expose file contents on the network.
 ## Identify the installed helper
 
 Run `mount_smbxfs -V` and compare it with `./tools/mount_smbxfs -V`
-from the build directory. Both should print `mount_smbxfs 1.1.10`.
+from the build directory. Both should print `mount_smbxfs 1.1.13`.
 This identifies the helper only. Use `-h` for usage and examples.
 The lowercase `-v` selects a dialect.
 
@@ -30,8 +30,8 @@ make, OpenSSL 3 and FreeBSD libmd. Build each target separately and keep
 the helper and module at the same revision.
 
 ~~~sh
-tar xzf smbxfs-1.1.10.tar.gz
-cd smbxfs-1.1.10
+tar xzf smbxfs-1.1.13.tar.gz
+cd smbxfs-1.1.13
 make
 make check
 make tests
@@ -405,11 +405,74 @@ only affects local path components. A directory entry outside Latin-1
 can cause EILSEQ when listing in Latin-1. Use UTF-8 for mixed languages.
 Account names and file contents are unaffected.
 
+## File locking
+
+Locking works on regular files without a special mount option. Use a
+writable mount for exclusive locks. Do not combine locking with delayed
+writes (`-W`). Ordinary mounts use the primary session for locks even when
+the pool contains several connections.
+
+| Interface | Behavior |
+|---|---|
+| `fcntl(F_SETLK)` | Acquire or replace a shared or exclusive byte range. A conflict returns `EAGAIN`. |
+| `fcntl(F_SETLKW)` | Wait for a compatible lock. A signal can interrupt the wait. |
+| `fcntl(F_GETLK)` | Report a local conflicting range or probe the server for conflicts. Remote results are approximate. |
+| `F_UNLCK` | Use `F_UNLCK` as the lock type with `F_SETLK`. Unlock a subrange, several ranges or the entire file. |
+| `flock(LOCK_SH / LOCK_EX)` | Share or exclude access to the entire file. Add `LOCK_NB` for immediate failure or use `LOCK_UN` to release. |
+
+POSIX locks belong to the process. Closing any descriptor for the same
+file releases that process's POSIX locks on it. A whole-file flock belongs
+to the open file description, survives `dup` and is released on its last
+close. Independent opens can conflict even within one process.
+
+Use `SEEK_SET`, `SEEK_CUR` or `SEEK_END`. A zero length covers the
+remainder of the file, including future growth. With `SEEK_END`, the
+client obtains the remote size at the start of each call. A negative
+offset selects a position before EOF. A negative length extends backwards
+from that position. For example, on a file of at least 64 bytes:
+
+~~~c
+struct flock tail = {
+    .l_type = F_WRLCK, .l_whence = SEEK_END, .l_start = -64, .l_len = 64
+};
+if (fcntl(fd, F_SETLK, &tail) == -1)
+    perror("lock last 64 bytes");
+~~~
+
+A lock stays at its absolute position if the file grows. Repeating the
+same EOF-relative request after growth addresses a different range. Use
+an absolute unlock when the original position is known, or unlock the
+whole file if all ranges held by the process should be released.
+
+Range splitting
+and conversions are not atomic against other SMB clients. Avoid lock
+upgrades under contention. There is no distributed deadlock detector.
+Acquire multiple locks in a consistent order.
+
+~~~sh
+sysctl vfs.smbxfs.max_locks
+sysctl vfs.smbxfs | grep 'locks_'
+~~~
+
+| Setting under `vfs.smbxfs` | Meaning |
+|---|---|
+| `max_locks` | Global admission limit, initially 4096. Exceeding it returns `ENOLCK`. Lowering it does not evict holders. |
+| `locks_active` | Tracked ranges across mounts, including stale claims pending cleanup. |
+| `locks_peak` | Highest simultaneous tracked range count since module load. |
+| `locks_conflicts` | Acquisitions that encountered contention, counted once per call. |
+| `locks_waiting` | Requests currently sleeping before a retry. |
+| `locks_recovered` | Ranges on handles resumed after reconnect. |
+| `locks_lost` | Ranges whose protection could not be maintained. |
+
+A partial unlock may turn one range into two and therefore need a free
+slot. Check the return value even when unlocking. After `ESTALE`, stop
+using the affected file, close it and verify its state before continuing.
+
 ## Durable V2 and persistent opens
 
 SMB2 uses DHnQ and DHnC. SMB3 uses DH2Q and DH2C with a per-open
 CreateGuid retained across reconnects and the server's default timeout.
-The implementation covers one byte-range lock per mount. Ordinary opens
+Each file and lock owner has its own handle. Ordinary opens
 are outside this mechanism. Use -RD for durability or -P for persistence.
 
 ~~~sh
@@ -516,7 +579,7 @@ mount_smbxfs [-aDFHiLMNPRWr] [-u uid] [-g gid] [-C charset] [-o options] [-p por
 | -R | Enable automatic recovery in the background (default). |
 | -N | Disable recovery and exit after mounting. |
 | -F | Compatibility alias for -R. The command exits after mounting. |
-| -D | Request durability for one SMB2/3 byte-range lock per mount. Pair with -R for recovery. |
+| -D | Request durability for SMB2/3 lock handles. Pair with -R for recovery. |
 | -H | Briefly retain a leased read handle and attributes, approximately 100 ms. Takes precedence over -L. |
 | -L | Keep a leased read window up to 64 KiB. Check for breaks before reuse. |
 | -M | Read-only mmap for immutable files. Remote changes can leave stale pages. |

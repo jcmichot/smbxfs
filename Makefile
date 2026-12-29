@@ -13,7 +13,8 @@ SHARED_SRC=	kmod/policy.c kmod/wire.c
 HELPER_SRC=	tools/mount_smbxfs.c tools/auth.c ${SHARED_SRC}
 HELPER_HDR=	VERSION tools/auth.h kmod/session.h kmod/x.h tools/nsmbrc.inc
 UNIT_TESTS=	tests/portable tests/credit tests/compound tests/ntlm_time tests/diagnostic tests/nsmbrc
-VM_TESTS=	tests/roundtrip tests/ops tests/locks tests/cache tests/bench \
+VM_TESTS=	tests/roundtrip tests/ops tests/locks tests/multilock tests/endlock \
+		tests/lockrate tests/lockcut tests/cache tests/bench \
 		tests/rate tests/edges tests/many tests/shared tests/cycle \
 		tests/refresh tests/four tests/recovery tests/projection tests/muxfault \
 		tests/poolbench tests/readpool tests/stripe tests/ahead
@@ -60,9 +61,16 @@ ${prog}: ${prog}.c
 	    -o $@ ${prog}.c ${LDFLAGS}
 .endfor
 
+# Optional application test against the public SQLite development package.
+# The kernel module and mount helper have no SQLite dependency.
+SQLITE_PREFIX?= /usr/local
+tests/sqltest: tests/sqltest.c
+	${CC} ${CPPFLAGS} ${CFLAGS} ${WARNINGS} -I${SQLITE_PREFIX}/include \
+	    -o $@ tests/sqltest.c ${LDFLAGS} -L${SQLITE_PREFIX}/lib -lsqlite3
+
 clean:
 	${MAKE} -C kmod clean
-	rm -f tools/mount_smbxfs ${UNIT_TESTS} ${VM_TESTS}
+	rm -f tools/mount_smbxfs tests/sqltest ${UNIT_TESTS} ${VM_TESTS}
 
 # Keep the optional mount wrapper out of the default command search path.
 PREFIX?=	/usr/local

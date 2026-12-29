@@ -2,7 +2,7 @@
   <img src="docs/smbxfs.png?v=94547686" width="640" alt="SMBxFS for FreeBSD">
 </p>
 
-# SMBxFS 1.1.10 — SMB client for FreeBSD
+# SMBxFS 1.1.13 — SMB client for FreeBSD
 
 SMBxFS mounts a remote SMB share as a local FreeBSD file system. Applications
 can use ordinary paths such as `/smb/backups` with `ls`, `cp`, `dd` or `rsync`.
@@ -149,6 +149,15 @@ The share was mounted read/write for these read measurements.
 ```sh
 mount_smbxfs -o connections=4,vers=3.1.1,sign 192.168.1.254 'Disque dur 1' freebox /freebox
 ```
+
+## File locking
+
+Multiple processes can lock different files or independent byte ranges
+on one mount. Shared readers can overlap. Use `fcntl(2)` for byte ranges
+or `flock(2)` for whole files. Byte ranges can be relative to the start,
+current offset or end of the file (`SEEK_SET`, `SEEK_CUR`, `SEEK_END`). The default global limit is 4096 tracked
+ranges. Delayed writes (`-W`) disable locking. See the [locking guide](docs/smbxfs.md#file-locking)
+for ownership, remote queries and recovery limits.
 
 ## Logs and troubleshooting
 

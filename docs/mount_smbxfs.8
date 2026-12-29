@@ -150,7 +150,8 @@ Prefer persistent handles when the server and share support them.
 Ordinary durable V2 is allowed when persistence is unavailable.
 Check the persistent_grants counter after locking.
 .It Fl D
-Request a durable SMB2 or SMB3 handle for the one supported byte-range lock.
+Request a durable SMB2 or SMB3 handle for each file and lock owner.
+Multiple ranges owned by the same process on a file share its handle.
 The server may decline the request.
 Use with
 .Fl R
