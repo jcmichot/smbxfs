@@ -502,6 +502,9 @@ negotiate(
 	s->seal = selected_index >= 3;
 	s->persistent_cap = s->seal && (le32dec(b + 88) & 0x10);
 	s->credits = le16dec(b + 14);
+	s->max_transact = le32dec(b + 92);
+	s->max_read = le32dec(b + 96);
+	s->max_write = le32dec(b + 100);
 	/* One common ceiling is safe for both reads and writes. */
 	s->limit = le32dec(b + 96) < le32dec(b + 100) ? le32dec(b + 96) :
 							le32dec(b + 100);

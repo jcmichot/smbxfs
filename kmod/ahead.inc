@@ -253,7 +253,7 @@ ahead_fill(struct xmount *m, struct live_file *lf, bool early)
 		c->source = lane;
 		c->reply = t->small;
 		unsigned unit = lane->session.multi ?
-		    MIN(lane->session.limit, a->unit) : lane->chunk;
+		    MIN(lane->session.max_read, a->unit) : lane->chunk;
 		c->t.size = MIN(unit, a->guard.size - a->next);
 		c->capacity = c->t.size + 256;
 		int n = x_io(packet + 120, 0, &lf->part[i], 0, a->next, c->t.size);

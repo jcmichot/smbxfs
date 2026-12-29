@@ -92,7 +92,7 @@ dir_batch(struct xmount *m, struct xhandle *dir, const char *path, bool first,
 		memcpy(b + 8, dir->id, 16);
 		le16enc(b + 24, 96);
 		le16enc(b + 26, 2);
-		le32enc(b + 28, MIN(m->chunk, 32768u));
+		le32enc(b + 28, MIN(m->session.max_transact, MIN(m->chunk, 32768u)));
 		b[32] = '*';
 		e = rpc(m, 14, 34, &len);
 		if (e)

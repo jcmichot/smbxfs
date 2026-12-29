@@ -118,5 +118,7 @@ link_freebsd() {
         $d/usr/lib/libc_nonshared.a $d/usr/lib/crtn.o
 }
 
-link_freebsd $out/mount_smbxfs u-*.o
-file $out/mount_smbxfs
+for tool in mount_smbxfs smbxutil; do
+    link_freebsd "$out/$tool" "u-$tool.c.o" u-auth.c.o u-wire.c.o u-policy.c.o
+    file "$out/$tool"
+done

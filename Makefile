@@ -12,7 +12,7 @@ SMBXFS_VERSION!=	cat VERSION
 SHARED_SRC=	kmod/policy.c kmod/wire.c
 HELPER_SRC=	tools/mount_smbxfs.c tools/auth.c ${SHARED_SRC}
 HELPER_HDR=	VERSION tools/auth.h kmod/session.h kmod/x.h tools/nsmbrc.inc
-UNIT_TESTS=	tests/portable tests/credit tests/compound tests/ntlm_time tests/diagnostic tests/nsmbrc
+UNIT_TESTS=	tests/portable tests/credit tests/compound tests/ntlm_time tests/diagnostic tests/nsmbrc tests/shares tests/login_case tests/table
 VM_TESTS=	tests/roundtrip tests/ops tests/locks tests/multilock tests/endlock \
 		tests/lockrate tests/lockcut tests/cache tests/bench \
 		tests/rate tests/edges tests/many tests/shared tests/cycle \
@@ -25,7 +25,12 @@ all: module helper
 module:
 	${MAKE} -C kmod all
 
-helper: tools/mount_smbxfs
+helper: tools/mount_smbxfs tools/smbxutil
+
+tools/smbxutil: tools/smbxutil.c tools/table.inc tools/login_case.h tools/shares.inc tools/rap.inc kmod/discovery.h ${HELPER_HDR} tools/auth.c ${SHARED_SRC}
+	${CC} ${CPPFLAGS} -I${OPENSSLINC} ${CFLAGS} ${WARNINGS} \
+	    -DSMBXFS_VERSION='"${SMBXFS_VERSION}"' -o $@ tools/smbxutil.c tools/auth.c \
+	    ${SHARED_SRC} ${LDFLAGS} -L${OPENSSLLIB} -lcrypto -lmd
 
 tools/mount_smbxfs: ${HELPER_SRC} ${HELPER_HDR}
 	${CC} ${CPPFLAGS} -I${OPENSSLINC} ${CFLAGS} ${WARNINGS} \
@@ -33,7 +38,7 @@ tools/mount_smbxfs: ${HELPER_SRC} ${HELPER_HDR}
 
 # The default checks need neither a network connection nor root privileges.
 .if "${BUILD_HOST_OS}" == "FreeBSD"
-check: tools/mount_smbxfs
+check: helper
 .endif
 check: ${UNIT_TESTS}
 	@set -e; for prog in ${UNIT_TESTS}; do ./$$prog; done
@@ -45,6 +50,9 @@ tests/portable: tests/portable.c ${SHARED_SRC} kmod/x.h
 	${CC} ${CPPFLAGS} -Ikmod ${CFLAGS} ${WARNINGS} -UNDEBUG \
 	    -o $@ tests/portable.c ${SHARED_SRC} ${LDFLAGS}
 
+tests/table: tools/table.inc
+tests/login_case: tools/login_case.h kmod/discovery.h kmod/session.h
+tests/shares: tools/shares.inc tools/rap.inc kmod/x.h
 tests/nsmbrc: tools/nsmbrc.inc
 tests/credit: kmod/credits.h kmod/session.h kmod/x.h
 tests/compound: kmod/session.h kmod/compound.h kmod/x.h
@@ -55,7 +63,7 @@ tests/diagnostic: kmod/diagnostic.h kmod/x.h
 # They are never installed or run by this Makefile.
 tests: check ${VM_TESTS}
 
-.for prog in tests/nsmbrc tests/credit tests/compound tests/ntlm_time tests/diagnostic ${VM_TESTS}
+.for prog in tests/table tests/login_case tests/shares tests/nsmbrc tests/credit tests/compound tests/ntlm_time tests/diagnostic ${VM_TESTS}
 ${prog}: ${prog}.c
 	${CC} ${CPPFLAGS} -Ikmod ${CFLAGS} -Wall -UNDEBUG \
 	    -o $@ ${prog}.c ${LDFLAGS}
@@ -70,7 +78,7 @@ tests/sqltest: tests/sqltest.c
 
 clean:
 	${MAKE} -C kmod clean
-	rm -f tools/mount_smbxfs tests/sqltest ${UNIT_TESTS} ${VM_TESTS}
+	rm -f tools/smbxutil tools/mount_smbxfs tests/sqltest ${UNIT_TESTS} ${VM_TESTS}
 
 # Keep the optional mount wrapper out of the default command search path.
 PREFIX?=	/usr/local
@@ -91,7 +99,7 @@ install-files:
 	    ${DESTDIR}${PREFIX}/libexec/smbxfs ${DESTDIR}${MANDIR}/man4 \
 	    ${DESTDIR}${MANDIR}/man8
 	${INSTALL} -m 555 kmod/smbxfs.ko ${DESTDIR}${KMODDIR}/
-	${INSTALL} -m 555 tools/mount_smbxfs tools/smbxfs-trace ${DESTDIR}${PREFIX}/bin/
+	${INSTALL} -m 555 tools/smbxutil tools/mount_smbxfs tools/smbxfs-trace ${DESTDIR}${PREFIX}/bin/
 	${INSTALL} -m 555 tools/mount ${DESTDIR}${PREFIX}/libexec/smbxfs/
 	${INSTALL} -m 444 docs/smbxfs.4 ${DESTDIR}${MANDIR}/man4/
-	${INSTALL} -m 444 docs/mount_smbxfs.8 ${DESTDIR}${MANDIR}/man8/
+	${INSTALL} -m 444 docs/smbxutil.8 docs/mount_smbxfs.8 ${DESTDIR}${MANDIR}/man8/

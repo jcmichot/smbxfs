@@ -1,0 +1,145 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.Dd December 29, 2026
+.Dt SMBXUTIL 8
+.Os
+.Sh NAME
+.Nm smbxutil
+.Nd list SMB shares, inspect sessions and display local SMBxFS mounts
+.Sh SYNOPSIS
+.Nm
+.Cm view
+.Op Fl dHlmqNRt
+.Op Fl U Ar login
+.Op Fl p Ar port
+.Op Fl v Ar dialect
+.Op Fl o Cm sign Ns | Ns Cm seal
+.Ar server | Fl A
+.Nm
+.Cm info
+.Op Fl dNt
+.Op Fl U Ar login
+.Op Fl p Ar port
+.Op Fl v Ar dialect
+.Op Fl o Cm sign Ns | Ns Cm seal
+.Ar server | Fl A
+.Nm
+.Cm status
+.Op Fl t
+.Nm
+.Fl V
+.Sh DESCRIPTION
+.Cm view
+uses an authenticated IPC$ connection and SRVSVC level 1 enumeration.
+When the named pipe is unavailable on SMB1, it tries RAP NetShareEnum
+on the existing session.
+Access denial does not trigger a retry.
+A server may restrict enumeration independently of access to a known share.
+.Cm info
+reports the negotiated dialect, protection, I/O limit in bytes,
+multi-credit, lease and persistent handle capabilities of the server.
+The query ends after SESSION_SETUP and does not require IPC$ access.
+For SMB2 and SMB3, MaxReadSize, MaxWriteSize and MaxTransactSize are
+the raw server limits in bytes. The field limit is the smaller of the
+read and write limits. SMB1 uses its negotiated buffer limit and displays
+n/a for the three SMB2 fields.
+These capabilities do not imply support on every share.
+.Cm status
+reads cached local mount information without contacting servers.
+Available space is the number of available blocks times the block size.
+Network queries require root and the matching loaded module.
+.Bl -tag -width indent
+.It Fl A
+Visit each server and login in the local credentials file without prompting.
+Continue after errors.
+.It Fl d
+Print the server, attempted user, final stage of each exchange, errno
+and available NTSTATUS to standard error. No kernel debug setting is needed.
+.It Fl H
+Include hidden shares and names ending in a dollar sign.
+.It Fl l
+List only disk shares whose root opens with directory listing rights.
+.It Fl m
+Perform the same check and print shell-quoted mount commands.
+The examples request read-write access by default and omit TCP port 445.
+Add
+.Fl r
+for a read-only mount. The probe only checks directory access.
+For SMB2 and SMB3 the command includes MaxReadSize, MaxWriteSize and
+MaxTransactSize in bytes from the successful disk probe.
+The suggested mount point is
+.Pa /smb/ Ns Ar share
+regardless of the server name.
+Review paths and create the chosen mount points before running them.
+No command is executed and no file is created.
+.It Fl q
+Print names only.
+Incompatible with
+.Fl m .
+.It Fl N
+Never prompt for a missing password.
+.It Fl R
+Use RAP directly for share enumeration.
+Requires an explicit
+.Fl v Cm 1.0
+and a kernel policy permitting SMB1.
+RAP can omit names longer than 12 bytes.
+The decoder rejects non-ASCII share names and incomplete listings.
+.It Fl t
+Stream tab-separated fields for scripts instead of aligning columns.
+Incompatible with
+.Fl m
+and
+.Fl q .
+.It Fl U Ar login
+Select a login, optionally qualified with a domain and backslash.
+With
+.Fl A ,
+filter entries by this login, ignoring case.
+The supplied spelling is used for authentication and disables case retries.
+.It Fl p Ar port
+Use a TCP port other than 445.
+.It Fl v Ar dialect
+Request one allowed dialect instead of automatic negotiation.
+.It Fl o Cm sign Ns | Ns Cm seal
+Request signed plaintext or encryption, respectively.
+.It Fl V
+Print the utility version.
+.El
+.Sh OUTPUT
+Aligned output is buffered until all servers have replied.
+Column widths include headers and account for terminal character widths.
+The buffer limit is 64 MiB.
+Diagnostics go to standard error.
+Mount examples use shell quoting and spaces between arguments.
+Long lines may wrap in a narrow terminal.
+.Sh LOGIN CASE
+For an automatically selected account, try the configured name first.
+On a logon failure, unknown user or rejected guest or null session,
+try distinct lowercase and uppercase ASCII spellings of the account.
+The domain and password remain unchanged.
+Up to three attempts may count toward a server lockout threshold.
+Use
+.Fl U
+to request a single spelling.
+.Sh FILES
+.Pa /root/.nsmbrc
+must be a regular file owned by root, mode 0600 or 0400.
+Use one [server:login] section per identity followed by a password= line.
+Lookup ignores case and preserves password bytes.
+Without an explicit login, a single matching account is required for one server.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+smbxutil view -N nas.example.org
+smbxutil view -A -m
+smbxutil view -A -U reader -l
+smbxutil view -v 1.0 -R -U lab legacy.example.org
+smbxutil info -o sign -U alice nas.example.org
+smbxutil info -d -A
+smbxutil status
+.Ed
+.Sh EXIT STATUS
+Exit status is 0 for success, 1 for a query or configuration failure,
+and 2 for invalid usage.
+.Sh SEE ALSO
+.Xr smbxfs 4 ,
+.Xr mount_smbxfs 8

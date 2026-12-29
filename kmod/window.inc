@@ -15,7 +15,7 @@ window_io(struct xmount *m, struct xhandle *f, struct uio *u, bool wr)
 	struct ticket jobs[XS_DEPTH];
 	const unsigned cmd = wr ? 9 : 8;
 	unsigned limit =
-	    m->session.multi ? MIN(m->session.limit, X_LARGE) : m->chunk;
+	    m->session.multi ? MIN(wr ? m->session.max_write : m->session.max_read, X_LARGE) : m->chunk;
 	unsigned window = limit * XS_DEPTH;
 	uint8_t *data = malloc(window, M_SMBX, M_WAITOK);
 	int e = 0;

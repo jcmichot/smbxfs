@@ -130,6 +130,12 @@ encryption.
 These options are mutually exclusive.
 SMB3 defaults to encryption.
 .Pp
+For SMB2 and SMB3, set MaxReadSize=N, MaxWriteSize=N and MaxTransactSize=N
+individually in decimal bytes (4096 to 4294967295).
+These optional ceilings bound reads, writes and directory enumeration buffers.
+Each connection also respects its negotiated limits, including after reconnect.
+Omit these options to use server negotiation alone.
+.Pp
 Use
 .Cm readahead_kib Ns = Ns Ar size
 for a READ size of 64 to 1024 KiB in steps of 64 and
@@ -332,6 +338,7 @@ kldunload smbxfs
 .Xr smbxfs 4 ,
 .Xr kldload 8 ,
 .Xr kldunload 8 ,
+.Xr smbxutil 8 ,
 .Xr sysctl 8 ,
 .Xr umount 8
 .Sh CAVEATS

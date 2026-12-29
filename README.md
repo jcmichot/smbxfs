@@ -2,7 +2,7 @@
   <img src="docs/smbxfs.png?v=94547686" width="640" alt="SMBxFS for FreeBSD">
 </p>
 
-# SMBxFS 1.1.13 — SMB client for FreeBSD
+# SMBxFS — SMB client for FreeBSD
 
 SMBxFS mounts a remote SMB share as a local FreeBSD file system. Applications
 can use ordinary paths such as `/smb/backups` with `ls`, `cp`, `dd` or `rsync`.
@@ -29,10 +29,60 @@ kldload smbxfs
 mkdir -p /smb
 ```
 
-Installation places the module in `/boot/kernel`, the helper and trace tool
+Installation places the module in `/boot/kernel`, the helper, `smbxutil` and trace tool
 in `/usr/local/bin`, and the manuals in `/usr/local/share/man`.
 When upgrading, unmount all SMBxFS shares and unload the previous module
 before loading the new one. Installation alone does not reload it.
+
+## Discover shares before mounting
+
+Run these commands as root after loading the matching module. For a single
+server, the utility selects the unique account in `/root/.nsmbrc`. Use
+`-U login` to resolve ambiguity. With `-A` it visits all configured server
+and login pairs without prompting.
+
+```sh
+smbxutil info nas.example.org
+smbxutil view -U alice nas.example.org
+smbxutil view -A -l
+smbxutil view -A -m
+smbxutil status
+```
+
+`view -m` prints a mount example for each disk share whose root
+the account can open for directory listing. For example, with `-o sign`:
+
+```sh
+mount_smbxfs -o vers=3.1.1,sign,MaxReadSize=65536,MaxWriteSize=65536,MaxTransactSize=65536 -- 'nas.example.org' 'Family photos' 'alice' /smb/'Family photos'
+```
+
+Examples request read-write access by default. Add `-r` for read-only access.
+Review each line, choose an unused local directory and create it first.
+No passwords are printed and no mounts are performed. See
+[smbxutil(8)](docs/smbxutil.8) for all options.
+
+For an SMB1 server without the SRVSVC pipe, `view` falls back to RAP
+on the same authenticated session. To request RAP directly, run
+`smbxutil view -v 1.0 -R -U alice legacy.example.org`. This requires SMB1
+to be allowed by the local policy. Long share names may be absent from RAP.
+
+Columns align across all servers after the last reply. Use
+`smbxutil view -A -m` to print shell-quoted mount commands without debug
+traces. For a single server use `smbxutil view -m nas.example.org`.
+For scripts, `smbxutil view -A -t`, `smbxutil info -A -t` and
+`smbxutil status -t` stream tab-separated fields. The names-only
+option `-q` still prints one name per line.
+
+Use `smbxutil info -d -A` to see the login and final protocol stage for
+each attempt on standard error. The normal output includes the server's
+MaxReadSize, MaxWriteSize and MaxTransactSize in bytes for SMB2 and SMB3.
+The -m option includes these ceilings for each accessible SMB2/3 disk share.
+The session count remains a manual choice.
+An info query needs no IPC$ tree. Listing shares still requires IPC$.
+
+Automatic login selection can retry an account in lowercase and uppercase
+after a login rejection. Use `-U freebox` to send exactly that spelling and
+avoid additional attempts on servers with strict account lockout policies.
 
 ## Mount a share
 
@@ -111,8 +161,8 @@ Both mounts used SMB 3.1.1 and four connections on the same 1 Gbit/s link.
 | Signed (`sign`) | **115 MB/s** | 920 Mbit/s |
 | Encrypted (`seal`) | **61 MB/s** | 488 Mbit/s |
 
-The signed transfer reached 92% of the nominal link rate. These are
-observations from this hardware, not release-specific performance guarantees.
+The signed transfer reached 92% of the nominal link rate. Results depend
+on the client, server and network.
 Use encryption when file contents must remain confidential.
 
 The two mount commands used for the measurements are shown below.
@@ -133,18 +183,21 @@ The following example uses a 1 MiB block size.
 dd if=/smb/large-file of=/dev/null bs=1m
 ```
 
-### Freebox Ultra with SMBxFS 1.1.10
+### Freebox Ultra
 
-The project maintainer measured read throughput on two Intel clients
-using the Freebox Ultra as the SMB server. Both clients used SMB 3.1.1
-with signing and four connections.
+The maintainer measured the following read speeds with FreeBSD clients.
 
-| Client CPU | Server | Read throughput | Equivalent payload rate |
+| Client | Server | Read throughput | Equivalent payload rate |
 |---|---|---:|---:|
-| Intel N97 | Freebox Ultra | **94 MB/s** | 752 Mbit/s |
-| Intel Core i7 | Freebox Ultra | **103 MB/s** | 824 Mbit/s |
+| Intel N97 | Freebox Ultra | **99 MB/s** | 792 Mbit/s |
+| Intel Core i7 | Freebox Ultra | **105 MB/s** | 840 Mbit/s |
+| Raspberry Pi 2 | Freebox Ultra | **5.6 MB/s** | 44.8 Mbit/s |
 
-The share was mounted read/write for these read measurements.
+Both Intel clients used SMB 3.1.1 with signing and four connections.
+On the Core i7, switching from signing (`sign`) to encryption (`seal`)
+reduced throughput from 105 MB/s to 103 MB/s in this test.
+
+Example signed mount for the Intel clients:
 
 ```sh
 mount_smbxfs -o connections=4,vers=3.1.1,sign 192.168.1.254 'Disque dur 1' freebox /freebox

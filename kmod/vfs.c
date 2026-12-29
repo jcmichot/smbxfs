@@ -96,6 +96,7 @@ struct dirty_extent {
  */
 struct recover_state {
 	struct xs_bootstrap config;
+	struct xs_limits limits;
 	uint8_t instance[16];
 	struct ucred *cred;
 	int fib;
@@ -1291,6 +1292,8 @@ start_lane(struct xmount *m)
 	return 0;
 }
 
+#include "discovery.inc"
+
 /* Check the private bootstrap before taking any network action. */
 static int
 x_mount(struct mount *mp)
@@ -1301,7 +1304,8 @@ x_mount(struct mount *mp)
 		return e;
 	if (mp->mnt_flag & MNT_UPDATE)
 		return EOPNOTSUPP;
-	if (vfs_getopt(mp->mnt_optnew, "bootstrap117", &p, &size) ||
+	bool capped = vfs_getopt(mp->mnt_optnew, "bootstrap118", &p, &size) == 0;
+	if ((!capped && vfs_getopt(mp->mnt_optnew, "bootstrap117", &p, &size)) ||
 	    size != sizeof(address))
 		return EINVAL;
 	memcpy(&address, p, sizeof(address));
@@ -1311,6 +1315,18 @@ x_mount(struct mount *mp)
 	e = copyin(address, b, sizeof(*b));
 	if (e)
 		goto fail;
+	if (capped) {
+		e = EINVAL;
+		if (vfs_getopt(mp->mnt_optnew, "limits118", &p, &size) ||
+		    size != sizeof(r->limits) || (b->offer & 1))
+			goto fail;
+		memcpy(&r->limits, p, sizeof(r->limits));
+		if ((r->limits.read && r->limits.read < 4096) ||
+		    (r->limits.write && r->limits.write < 4096) ||
+		    (r->limits.transact && r->limits.transact < 4096))
+			goto fail;
+		e = 0;
+	}
 	/* Validate even when nmount is called without the helper. */
 	if (b->read_depth > 8 || b->read_kib > 1024 || b->read_kib % 64) {
 		e = EINVAL;
@@ -1371,6 +1387,7 @@ x_mount(struct mount *mp)
 		strlcpy(lane->log_path, m->log_path, sizeof(lane->log_path));
 		lane->trace_id = atomic_fetchadd_int(&debug_next, 1) + 1;
 		lane->recover->config = *b;
+		lane->recover->limits = r->limits;
 		e = establish(lane, lane->recover, 1u << dialect, false, &retry);
 		if (e)
 			goto fail;

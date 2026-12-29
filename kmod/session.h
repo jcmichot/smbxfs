@@ -13,6 +13,11 @@ struct xs_local {
 	uint8_t everyone, group_read, latin1, prefer_persistent;
 };
 
+/* Optional per-mount ceilings in bytes. Zero inherits negotiation. */
+struct xs_limits {
+	uint32_t read, write, transact;
+};
+
 struct xs_session {
 	struct xs_local local;
 	uint32_t persistent_cap;
@@ -23,6 +28,7 @@ struct xs_session {
 	 */
 	uint64_t sid, mid;
 	uint32_t credits, limit;
+	uint32_t max_read, max_write, max_transact;
 	/*
 	 * Signing key and directional encryption keys from the client's
 	 * perspective.

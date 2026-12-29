@@ -375,3 +375,76 @@ lockf -k -t 0 /mnt2/test.lock /bin/echo acquired
 
 The second command should fail with exit status 75 during the hold and
 succeed afterwards. Keep the lock file in place for both attempts.
+
+## Share discovery
+
+Run `make check` for the offline credential and NDR fixtures. In an isolated
+FreeBSD guest, install the matching module and tools, then load the module.
+Use a private root .nsmbrc with test accounts only. Provide two readable
+disks, one containing a space and apostrophe in its name, and a visible
+disk denied to the account.
+
+```sh
+smbxutil info -A
+smbxutil view -A -H
+smbxutil view -A -m -o sign
+smbxutil view -A -m -o seal
+smbxutil view -lq -N -U lab server
+smbxutil status
+```
+
+Check that the denied disk and IPC$ never appear in the generated lines.
+Review the quoting with `sh -n` before using any example. Mount a known
+readable share read-only at a test directory, verify its mode and path in
+`status`, then unmount and verify the row disappears. Test each configured
+dialect separately on servers that provide SRVSVC. Never enable obsolete
+protocols on a production server to run this test.
+
+### SMB1 RAP and multiple identities
+
+Use two isolated servers with NT1 and signing enabled. Leave the SRVSVC
+pipe available on alpha and disable the RPC service on beta while keeping
+LANMAN transactions available. Configure two test users on each server.
+Use four distinct sections in root's private .nsmbrc. Give lab access to
+the share named after the server and reader access to ReadOnly. Deny
+both accounts access to Prive. Add a share named Disque d'essai to
+distinguish Unicode SRVSVC results from short RAP names.
+
+Run each command with the lab TCP port if it differs from 445.
+
+```sh
+smbxutil info -A
+smbxutil view -v 1.0 -A
+smbxutil view -v 1.0 -R -A -H
+smbxutil view -v 1.0 -R -A -m
+smbxutil view -v 1.0 -R -A -U lab
+```
+
+Check for four info rows, four distinct read-only mount commands, no
+Prive command and two lab-only listings. Check the beta log for failed
+pipe opens followed by successful LANMAN transactions. On alpha, only
+the ordinary listing should include the long name. On a disposable
+guest, make the second entry invalid and rerun info. Expect exit 1
+with three successful rows. Do not copy credential files to test logs.
+
+The offline shares test also exercises invalid offsets, incomplete
+transactions, invalid comments, missing terminators and RAP status codes.
+
+### Login case regression
+
+The offline login_case test checks duplicate suppression, domains and
+the status and stage conditions for retries. To model a case-sensitive
+service in a disposable FreeBSD guest, build a separate test executable
+from the repository root. Do not install it.
+
+```sh
+cc -o /tmp/case -DSMBXFS_VERSION='"fixture"' -Wl,--wrap=sysctlbyname \
+  tools/smbxutil.c tools/auth.c tests/case_fixture.c kmod/wire.c kmod/policy.c \
+  -lcrypto -lmd
+```
+
+Configure one LAB entry for a test server accepting lab. The wrapper only
+intercepts LAB. The lowercase attempt uses the real module and server.
+Run `/tmp/case info -d -A` for logon failure and
+`TEST_GUEST=1 /tmp/case view -d -A` for guest rejection. Expect a retry
+as lab. An explicit `-U LAB` must fail once without retrying.

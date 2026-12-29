@@ -1,4 +1,4 @@
-# SMBxFS 1.1.13 operator guide
+# SMBxFS operator guide
 
 SMBxFS mounts a remote share on FreeBSD. One kernel module, `smbxfs.ko`,
 negotiates SMB1, SMB2 and SMB3 and authenticates with SPNEGO/NTLMv2.
@@ -13,7 +13,7 @@ expose file contents on the network.
 ## Identify the installed helper
 
 Run `mount_smbxfs -V` and compare it with `./tools/mount_smbxfs -V`
-from the build directory. Both should print `mount_smbxfs 1.1.13`.
+from the build directory. Both should report the same version.
 This identifies the helper only. Use `-h` for usage and examples.
 The lowercase `-v` selects a dialect.
 
@@ -30,8 +30,8 @@ make, OpenSSL 3 and FreeBSD libmd. Build each target separately and keep
 the helper and module at the same revision.
 
 ~~~sh
-tar xzf smbxfs-1.1.13.tar.gz
-cd smbxfs-1.1.13
+git clone --branch main https://github.com/jcmichot/smbxfs.git
+cd smbxfs
 make
 make check
 make tests
@@ -44,8 +44,8 @@ also builds the integration tools without running them. `make clean`
 removes build products.
 
 Run `make install` as root to install the matching module in
-`/boot/kernel/smbxfs.ko`, the helper and `smbxfs-trace` in
-`/usr/local/bin`, and both man pages in `/usr/local/share/man`.
+`/boot/kernel/smbxfs.ko`, the helper, `smbxutil` and `smbxfs-trace` in
+`/usr/local/bin`, and all three man pages in `/usr/local/share/man`.
 Use `make install DESTDIR=/tmp/stage` for packaging. With matching artifacts already built, use
 `make -DNO_BUILD install` to skip compilation. Installation does
 not reload the kernel module. Unmount all shares and unload any older
@@ -79,7 +79,123 @@ A missing file or unmatched entry selects the terminal prompt. Explicit
 -i or -o stdin bypasses the file. The file is read only at mount time.
 Unmount and mount again after rotating credentials.
 
-## 1.1.8 pool test
+## Discover shares and generate mount examples
+
+The installed `smbxutil` uses the same credential file and dialect policy as
+the mount helper. Use the root account for network queries. For example,
+with a private `/root/.nsmbrc` containing a single account for a NAS:
+
+```sh
+smbxutil info -N 192.168.78.26
+smbxutil view -H 192.168.78.26
+smbxutil view -lq -U JCMICHOT 192.168.78.26
+smbxutil view -m -o sign -v 3.1.1 192.168.78.26
+smbxutil info -A
+smbxutil view -A -m
+smbxutil status
+```
+
+Use `-A` only with trusted entries. It contacts all configured servers with
+their respective credentials, optionally filtered by `-U`. A failure gives
+a nonzero final status even if later servers succeed. With an explicit
+server and login, a missing password prompts on the terminal unless
+`-N` is set. Use `-p` for a nonstandard port.
+
+The default listing excludes hidden shares. A listed share may be
+inaccessible. Both `-l` and `-m` attempt to open each disk root for listing,
+without testing writes. Each check creates a fresh session. The generated
+commands use the negotiated dialect and protection, preserve the login,
+and propose mounts under `/smb/share`. Add `-r` for read-only access.
+Only nonstandard ports appear in the command. Review the output
+before use. Select distinct existing mount points for different accounts.
+The utility never creates a directory or runs a printed command.
+
+`status` uses cached local mount data. It requires no credentials and
+remains usable when a server is offline. The reported counts are in blocks.
+See [smbxutil(8)](smbxutil.8).
+
+Columns align across all servers after the last reply. Use
+`smbxutil view -A -m` to print shell-quoted mount commands without debug
+traces. For a single server use `smbxutil view -m nas.example.org`.
+For scripts, `smbxutil view -A -t`, `smbxutil info -A -t` and
+`smbxutil status -t` stream tab-separated fields. The names-only
+option `-q` still prints one name per line.
+
+### Login diagnostics and server limits
+
+```sh
+smbxutil info -d -A
+smbxutil view -d 192.168.1.254
+smbxutil info -d -U freebox 192.168.1.254
+```
+
+With automatic selection, the first authentication uses the spelling from
+the credentials file. On a logon failure, unknown user or rejected guest
+or null session, the utility tries distinct ASCII lowercase and uppercase
+spellings of the login. For example, FREEBOX can retry as freebox. The
+domain and password stay unchanged. A successful spelling is used for
+subsequent probes and printed mount commands. The file is never edited.
+Use the known working spelling in the file to avoid failed logins.
+On systems with lockout policies, use `-U` to disable these extra attempts.
+The mount helper still uses its explicitly supplied identity.
+
+The `-d` flag writes diagnostics to stderr, including the user, final
+stage, errno and available NTSTATUS. The normal output stays on stdout.
+A successful info query proves session setup only. A view query also
+needs the IPC$ tree and share enumeration permissions.
+
+| Field | SMB2 and SMB3 meaning |
+|---|---|
+| MaxReadSize | Maximum read length advertised by the server, in bytes |
+| MaxWriteSize | Maximum write length advertised by the server, in bytes |
+| MaxTransactSize | Maximum transaction size advertised by the server, in bytes |
+| limit | Smaller of MaxReadSize and MaxWriteSize |
+
+These ceilings do not predict throughput or actual request sizes. SMB1
+reports its buffer limit and marks the three separate values as n/a.
+Install and load the matching kernel module before using the utility.
+
+### Multiple accounts and legacy share discovery
+
+For example, the following private file configures two independent servers.
+Replace the examples with the appropriate credentials and set mode 0600.
+Create a separate section for each server and login pair.
+
+```ini
+[alpha.example.org:lab]
+password=example-one
+[alpha.example.org:reader]
+password=example-two
+[beta.example.org:lab]
+password=example-three
+[beta.example.org:reader]
+password=example-four
+```
+
+```sh
+smbxutil info -A
+smbxutil view -A -U reader -l
+smbxutil view -A -m
+smbxutil view -U lab -v 1.0 beta.example.org
+smbxutil view -U lab -v 1.0 -R beta.example.org
+```
+
+When a single host has multiple logins, specify `-U` or use `-A` to
+visit all configured pairs. A failed query sets the final exit code to 1.
+Successful rows from other accounts remain available.
+
+On an established SMB1 session, an unavailable SRVSVC pipe automatically
+selects RAP NetShareEnum on IPC$. Authentication and permission errors
+are returned directly. Use `-R` only with an explicit `-v 1.0` for direct
+RAP, including servers that expose a pipe but cannot bind SRVSVC.
+This does not change the kernel dialect policy. Signed NT1 over direct
+TCP and the existing authentication method are still required.
+RAP supplies short names only. A server may omit names longer than 12
+bytes. Non-ASCII OEM names and incomplete replies cause a query error.
+Try ordinary SRVSVC enumeration for a complete Unicode listing.
+Use the matching module and utility together after upgrading.
+
+## Connection pool test
 
 Unmount and unload the previous module before testing. The matching loader is mandatory.
 The source Makefile builds binaries only. Use root on an isolated guest.
@@ -92,6 +208,10 @@ mkdir -p /mnt/smb
 ./tests/readpool /mnt/smb/file1 /mnt/smb/file2 /mnt/smb/file3 /mnt/smb/file4
 umount /mnt/smb
 ~~~
+
+On a FreeBSD Intel Core i7 client with a Freebox Ultra NAS,
+the maintainer measured 105 MB/s with `sign` and 103 MB/s with `seal`.
+See the [Freebox results](../README.md#freebox-ultra).
 
 Repeat with connections=1, 2 and 4 and the same four large, distinct,
 stable files. The read-only probe prints aggregate MiB/s and deltas for
@@ -539,7 +659,7 @@ For example, `smbxfs: unmounted dialect=SMB3.1.1 mount=11 path=/smb`.
 Control characters in the path appear as question marks. Disable event
 logging with `sysctl vfs.smbxfs.log_mounts=0` to omit the local path.
 
-Since 1.1.9 a failed connection also reports the stage, NTSTATUS and local
+A failed connection also reports the stage, NTSTATUS and local
 errno when mount logging is enabled. No debug mask is required. After a
 failed mount, run `dmesg -a | grep 'smbxfs:.*stage=' | tail -20`.
 Example messages from different attempts are shown below.
@@ -690,3 +810,19 @@ lock after a TCP cut. After a service restart the server rejected the
 old handle. The client blocked stale reads and writes. SMB1 recovered
 the session without recovering the lock. The server OS stayed up.
 The VM tests did not include a continuously available share.
+
+## Per-mount SMB2 and SMB3 limits
+
+`smbxutil view -A -m` includes the byte limits returned by each disk probe.
+For example, to mount a share with a 64 KiB ceiling on each operation:
+
+```sh
+mount_smbxfs -r -o vers=3.1.1,seal,MaxReadSize=65536,MaxWriteSize=65536,MaxTransactSize=65536 nas 'Family photos' alice /mnt/photos
+```
+
+Each option is optional and accepts 4096 through 4294967295 decimal bytes.
+The client limits reads, writes and directory listing buffers respectively.
+Each new session applies the smaller of the configured and advertised values.
+Credits and local buffer sizes can reduce the actual request size further.
+The connection count and read-ahead depth remain independent settings.
+SMB1 commands omit all three options.

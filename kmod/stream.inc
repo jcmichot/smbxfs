@@ -34,7 +34,7 @@ stream_batch(struct xmount *m, struct xhandle *f, struct uio *u, bool wr,
 	mtx_unlock(&q->q);
 	unsigned unit = (atomic_load_acq_int(&block_kib) / 64) * X_CHUNK;
 	unsigned limit =
-	    m->session.multi ? MIN(m->session.limit, unit) : m->chunk;
+	    m->session.multi ? MIN(wr ? m->session.max_write : m->session.max_read, unit) : m->chunk;
 	limit = MIN(limit, left);
 	/* Split one read syscall into disjoint requests, even when it fits
 	 * in one negotiated block. Keep each session within its own limit. */
@@ -43,7 +43,7 @@ stream_batch(struct xmount *m, struct xhandle *f, struct uio *u, bool wr,
 		for (unsigned i = 0; i < m->connections; i++) {
 			struct xmount *lane = stripe_lane(m, i);
 			limit = MIN(limit, lane->session.multi ?
-			    lane->session.limit : lane->chunk);
+			    (wr ? lane->session.max_write : lane->session.max_read) : lane->chunk);
 		}
 		/* Preserve negotiated sub-credit limits on small servers. */
 		if (limit >= X_CHUNK)

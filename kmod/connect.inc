@@ -47,8 +47,8 @@ open_peer(struct xmount *m, struct recover_state *r)
 /* A legacy probe is allowed only on the initial mount. Never downgrade
  * a recovered tree or retry a rejected SESSION_SETUP. */
 static int
-establish(struct xmount *m, struct recover_state *r, unsigned offer,
-    bool initial, bool *retry)
+connect_session(struct xmount *m, struct recover_state *r, unsigned offer,
+    bool initial, bool *retry, bool session_only)
 {
 	bool legacy = false;
 	*retry = false;
@@ -83,6 +83,22 @@ establish(struct xmount *m, struct recover_state *r, unsigned offer,
 		return e;
 	}
 	m->dialect = m->session.dialect;
+	if (session_only) {
+		xs_begin(&m->diag, "SESSION_SETUP.complete");
+		return 0;
+	}
+	/* Reapply the original ceilings on each new session. Never carry
+	 * a previous server's negotiated sizes across a reconnect. */
+	if (m->dialect) {
+		struct xs_session *s = &m->session;
+		if (r->limits.read)
+			s->max_read = MIN(s->max_read, r->limits.read);
+		if (r->limits.write)
+			s->max_write = MIN(s->max_write, r->limits.write);
+		if (r->limits.transact)
+			s->max_transact = MIN(s->max_transact, r->limits.transact);
+		s->limit = MIN(s->max_read, s->max_write);
+	}
 	m->local = r->config.local;
 	m->mode = r->config.mode;
 	if (m->mode & XS_RECOVER)
@@ -97,4 +113,12 @@ establish(struct xmount *m, struct recover_state *r, unsigned offer,
 	if (error)
 		connection_failure(m, error);
 	return error;
+}
+
+/* Mount and recovery always need a connected tree. */
+static int
+establish(struct xmount *m, struct recover_state *r, unsigned offer,
+    bool initial, bool *retry)
+{
+	return connect_session(m, r, offer, initial, retry, false);
 }

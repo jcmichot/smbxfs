@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause
- * Private credential lookup for mount_smbxfs. The caller has already
+ * Private credential lookup for mount_smbxfs and smbxutil. The caller has already
  * checked the real UID and disabled core dumps. Never log file contents.
  */
 #include <sys/stat.h>
@@ -61,8 +61,10 @@ rc_lookup(char *text, const char *host, const char *user, char *out, size_t cap)
 
 /* Read once into bounded storage that can be wiped, without stdio copies.
  * Verify ownership and mode on the open descriptor before reading. */
+typedef int (*rc_visit)(char *, void *);
+
 static int
-rc_read(const char *path, const char *host, const char *user, char *out, size_t cap)
+rc_load(rc_visit visit, void *arg, const char *path)
 {
 	const size_t max = 1024 * 1024;
 	struct stat st;
@@ -97,7 +99,7 @@ rc_read(const char *path, const char *host, const char *user, char *out, size_t 
 		goto done;
 	}
 	buf[used] = '\0';
-	result = rc_lookup(buf, host, user, out, cap);
+	result = visit(buf, arg);
 done:
 	{
 		int saved = errno;
@@ -105,12 +107,33 @@ done:
 			explicit_bzero(buf, used);
 			free(buf);
 		}
-		if (result < 0)
-			explicit_bzero(out, cap);
 		close(fd);
 		errno = saved;
 	}
 	return result;
+}
+
+struct rc_match {
+	const char *host, *user;
+	char *out;
+	size_t cap;
+};
+
+static int
+rc_find(char *buf, void *arg)
+{
+	struct rc_match *m = arg;
+	return rc_lookup(buf, m->host, m->user, m->out, m->cap);
+}
+
+static int
+rc_read(const char *path, const char *host, const char *user, char *out, size_t cap)
+{
+	struct rc_match m = {host, user, out, cap};
+	int ret = rc_load(rc_find, &m, path);
+	if (ret < 0)
+		explicit_bzero(out, cap);
+	return ret;
 }
 
 /* Resolve the account home rather than trusting HOME inherited via sudo. */

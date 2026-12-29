@@ -48,14 +48,15 @@ mount_option(char *token, char **value)
 		{ "delay", 'W' }, { "ro", 'r' }, { "rw", 'w' }, { "nosuid", 0 },
 		{ "connections", 'c' }, { "sign", 's' }, { "seal", 'e' },
 		{ "readahead_kib", 'k' }, { "readahead_depth", 'd' },
-		{ "noexec", 0 } };
+		{ "MaxReadSize", '1' }, { "MaxWriteSize", '2' },
+		{ "MaxTransactSize", '3' }, { "noexec", 0 } };
 
 	char *name = strsep(&token, "=");
 	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
 		if (strcmp(name, names[i].name))
 			continue;
 		int ch = names[i].option;
-		if (ch && strchr("ugCvpckd", ch)) {
+		if (ch && strchr("ugCvpckd123", ch)) {
 			if (!token || !*token)
 				errx(1, "missing value for %s", name);
 		} else if (token)
@@ -103,6 +104,9 @@ usage(FILE *out)
 	    "  sign               Signed plaintext (SMB2/3). Choose sign OR seal.\n"
 	    "  seal               Require encryption (SMB3 default).\n"
 	    "  connections=N      1 (default), 2 or 4. Pools exclude -L, -H, -M and -W.\n"
+	    "  MaxReadSize=N      SMB2/3 read ceiling in bytes.\n"
+	    "  MaxWriteSize=N     SMB2/3 write ceiling in bytes.\n"
+	    "  MaxTransactSize=N  SMB2/3 transaction ceiling in bytes.\n"
 	    "  readahead_kib=N    64 to 1024 KiB in steps of 64.\n"
 	    "  readahead_depth=N  1 to 8 requests per connection.\n"
 	    "\n"
@@ -135,6 +139,7 @@ main(int argc, char **argv)
 		return 0;
 	}
 
+	struct xs_limits limits = { 0 };
 	struct xs_local local = { 0 };
 	struct xs_bootstrap b = { 0 }, *bootstrap = &b;
 	char path[PATH_MAX], password[1024], allowed[X_NAMES];
@@ -163,6 +168,18 @@ main(int argc, char **argv)
 		switch (ch) {
 		case 0:
 			break;
+		case '1':
+		case '2':
+		case '3': {
+			uint32_t *field = ch == '1' ? &limits.read :
+			    ch == '2' ? &limits.write : &limits.transact;
+			const char *error;
+			long long n = strtonum(value, 4096, UINT32_MAX, &error);
+			if (*field || error || value[strspn(value, "0123456789")])
+				errx(1, "expected one size per option, 4096..4294967295 bytes");
+			*field = (uint32_t)n;
+			break;
+		}
 		case 'k':
 		case 'd': {
 			const char *error;
@@ -306,6 +323,9 @@ main(int argc, char **argv)
 			errx(1, "unsupported or forbidden dialect");
 		offer = bit;
 	}
+	int capped = limits.read || limits.write || limits.transact;
+	if (capped)
+		offer &= 0x3e;
 	if (local.prefer_persistent) {
 		offer &= 0x38;
 		if (!offer || (mode & XS_DELAY))
@@ -350,7 +370,9 @@ main(int argc, char **argv)
 	 * the key itself. The kernel owns every socket from the first SYN. */
 	struct iovec options[] = { { "fstype", 7 }, { "smbxfs", 7 },
 	    { "fspath", 7 }, { path, strlen(path) + 1 },
-	    { "bootstrap117", sizeof("bootstrap117") }, { &bootstrap, sizeof(bootstrap) } };
+	    { capped ? "bootstrap118" : "bootstrap117", sizeof("bootstrap117") },
+	    { &bootstrap, sizeof(bootstrap) },
+	    { "limits118", sizeof("limits118") }, { &limits, sizeof(limits) } };
 	error = EAFNOSUPPORT;
 	for (struct addrinfo *ai = all; ai; ai = ai->ai_next) {
 		if (ai->ai_addrlen > sizeof(b.peer) ||
@@ -358,7 +380,7 @@ main(int argc, char **argv)
 			continue;
 		memset(b.peer, 0, sizeof(b.peer));
 		memcpy(b.peer, ai->ai_addr, ai->ai_addrlen);
-		if (!nmount(options, sizeof(options)/sizeof(options[0]), flags)) {
+		if (!nmount(options, capped ? 8 : 6, flags)) {
 			error = 0;
 			break;
 		}

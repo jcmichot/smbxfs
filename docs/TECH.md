@@ -280,7 +280,7 @@ Control characters in local paths appear as question marks. Set
 `vfs.smbxfs.log_mounts=0` to suppress these events independently of
 the debug mask.
 
-### Connection diagnostics in 1.1.9
+### Connection diagnostics
 
 Each connection owns a diagnostic record. CONNECT, NEGOTIATE, the two
 SESSION_SETUP exchanges and TREE_CONNECT each start with an empty status.
@@ -392,3 +392,51 @@ running them. Use a disposable share for tests that create or modify files.
 
 See the [integration test guide](tests/README.md) for the test environment
 and [dependency notes](DEPENDENCIES.md) for external components.
+
+## Short-lived discovery sessions
+
+The [smbxutil(8)](smbxutil.8) utility resolves names and imports credentials
+using the mount helper's parser and key derivation code. A privileged
+binary sysctl accepts a fixed query and returns negotiated capabilities or
+one bounded reply. The module checks the dialect policy and reuses the
+serial transport. Each query owns a private connection and clears the
+bootstrap on teardown. No mount, recovery worker or new device is needed.
+
+Share discovery opens srvsvc on IPC$ and requests NetrShareEnum level 1
+over DCE/RPC. Only NDR32 is offered. Each reply is bounded to 128 fragments
+and 256 KiB. User space validates the deferred UTF-16 strings, checks the
+resume handle and limits enumeration to 128 pages. An unavailable srvsvc pipe
+on the first SMB1 page triggers a single RAP NetShareEnum level 1 request
+through the LANMAN transaction endpoint on the same IPC$ tree. A transport
+failure, access denial or continuation page cannot trigger this fallback.
+SMB2 and SMB3 never issue RAP. The kernel builds a fixed SMB transaction.
+User space validates offsets, byte counts, comment pointers and the
+converter before exposing any rows. RAP responses must fit in one
+transaction reply. Fragmented or incomplete listings fail explicitly.
+Only ASCII share names are accepted because the OEM code page is unknown.
+The extra access probe opens the existing root with FILE_LIST_DIRECTORY.
+It neither establishes write access nor verifies access to every file.
+Local status uses getmntinfo with MNT_NOWAIT and never reads credentials.
+
+### Session diagnostics and negotiated limits
+
+The private discovery reply carries a bounded stage name, an operation
+error and optional NTSTATUS. Transport and sysctl failures remain distinct.
+Session-only queries stop before TREE_CONNECT. Enumeration and access
+probes use the original tree setup path. The NEGOTIATE decoder keeps the
+three independent SMB2 size fields alongside the common I/O ceiling.
+This change does not alter read or write scheduling.
+
+Only the first page with an implicit identity can retry spelling. A
+failed guest or null session is discarded. The next variant starts a
+fresh connection. The response key is independent of the ASCII case
+of the account component. The domain stays unchanged and the utility
+wipes the plaintext password before opening a connection.
+
+## Negotiated request sizes
+
+The mount helper passes optional SMB2/3 size ceilings to the kernel
+only when requested. Recovery keeps the original
+ceilings across reconnects and applies them separately on each pool member.
+Multi-credit transfers use directional limits. Directory queries also respect
+MaxTransactSize. Discovery reports raw negotiated values before mount limits.
