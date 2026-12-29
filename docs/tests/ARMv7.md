@@ -1,7 +1,7 @@
 # FreeBSD ARMv7 guest test
 
 Use [armv7-vm.sh](../../tests/armv7-vm.sh) on Linux to boot a 32-bit FreeBSD guest,
-load one SMBXFS module, mount six dialects in sequence and unload it.
+load one SMBxFS module, mount six dialects in sequence and unload it.
 This checks interoperability and file contents. The ARMv7 workflow
 collects no throughput measurements.
 

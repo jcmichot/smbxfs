@@ -1,4 +1,4 @@
-# Testing SMBXFS
+# Testing SMBxFS
 
 Start with `make check` in the source root on FreeBSD. It needs a C compiler
 and runs offline as an ordinary user. The next level exercises one

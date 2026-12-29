@@ -1,6 +1,6 @@
-# SMBXFS 1.1.10 operator guide
+# SMBxFS 1.1.10 operator guide
 
-SMBXFS mounts a remote share on FreeBSD. One kernel module, `smbxfs.ko`,
+SMBxFS mounts a remote share on FreeBSD. One kernel module, `smbxfs.ko`,
 negotiates SMB1, SMB2 and SMB3 and authenticates with SPNEGO/NTLMv2.
 Each mount has one remote identity. Local access defaults to root only.
 All mounts use `nosuid` and `noexec`.
@@ -20,7 +20,7 @@ The lowercase `-v` selects a dialect.
 A missing `vfs.smbxfs.allowed_dialects` means the kernel interface is
 unavailable. Check `kldstat -n smbxfs.ko`. If absent, load the matching
 installed module with `kldload smbxfs` or the local build with
-`kldload ./kmod/smbxfs.ko`. Unmount all SMBXFS shares before unloading
+`kldload ./kmod/smbxfs.ko`. Unmount all SMBxFS shares before unloading
 an old module. Verify with `sysctl vfs.smbxfs.allowed_dialects`.
 
 ## Build from source
@@ -296,7 +296,7 @@ their owners and notifies the kernel worker once. The replacement waits for the 
 receiver and in-flight batches to retire before switching the socket, keys,
 credits and message IDs. The new connection gets its own receiver.
 
-The interrupted operation can fail or return a confirmed prefix. SMBXFS
+The interrupted operation can fail or return a confirmed prefix. SMBxFS
 does not replay it. An old cached FileId cannot be used or closed on the
 new tree. A unique open that retained its old handle returns ESTALE on
 further I/O. Close it and check the file identity and contents before

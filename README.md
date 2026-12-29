@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="docs/smbxfs.png" width="640" alt="SMBXFS for FreeBSD">
+  <img src="docs/smbxfs.png?v=94547686" width="640" alt="SMBxFS for FreeBSD">
 </p>
 
-# SMBXFS 1.1.10 — SMB client for FreeBSD
+# SMBxFS 1.1.10 — SMB client for FreeBSD
 
-SMBXFS mounts a remote SMB share as a local FreeBSD file system. Applications
+SMBxFS mounts a remote SMB share as a local FreeBSD file system. Applications
 can use ordinary paths such as `/smb/backups` with `ls`, `cp`, `dd` or `rsync`.
 
 One kernel module, `smbxfs.ko`, handles SMB1, SMB2 and SMB3. The mount helper
@@ -31,7 +31,7 @@ mkdir -p /smb
 
 Installation places the module in `/boot/kernel`, the helper and trace tool
 in `/usr/local/bin`, and the manuals in `/usr/local/share/man`.
-When upgrading, unmount all SMBXFS shares and unload the previous module
+When upgrading, unmount all SMBxFS shares and unload the previous module
 before loading the new one. Installation alone does not reload it.
 
 ## Mount a share
@@ -133,7 +133,7 @@ The following example uses a 1 MiB block size.
 dd if=/smb/large-file of=/dev/null bs=1m
 ```
 
-### Freebox Ultra with SMBXFS 1.1.10
+### Freebox Ultra with SMBxFS 1.1.10
 
 The project maintainer measured read throughput on two Intel clients
 using the Freebox Ultra as the SMB server. Both clients used SMB 3.1.1

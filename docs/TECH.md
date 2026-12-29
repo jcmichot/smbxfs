@@ -1,6 +1,6 @@
-# SMBXFS internals
+# SMBxFS internals
 
-SMBXFS exposes an SMB share through the FreeBSD virtual file system (VFS).
+SMBxFS exposes an SMB share through the FreeBSD virtual file system (VFS).
 A single kernel module, `smbxfs.ko`, implements SMB1, SMB2 and SMB3 over
 direct TCP. The unit of administration is a **mount**. The unit of transport
 and recovery is a **session**. A mount has one remote identity, even when it

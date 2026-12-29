@@ -1,7 +1,7 @@
-SMBXFS third-party notices for FreeBSD 14.5 and 15.2, amd64
+SMBxFS third-party notices for FreeBSD 14.5 and 15.2, amd64
 ============================================================
 
-Original SMBXFS code is distributed under LICENSE (BSD-2-Clause).
+Original SMBxFS code is distributed under LICENSE (BSD-2-Clause).
 These notices retain their own terms. Inclusion of a notice does not mean
 that the entire corresponding component is copied into either executable.
 The list conservatively includes interface headers and external providers.

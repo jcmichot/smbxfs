@@ -1,4 +1,4 @@
-# SMBXFS dependency and binary provenance review
+# SMBxFS dependency and binary provenance review
 
 ## runtime changes
 
@@ -13,7 +13,7 @@ The client includes kernel tracing and a shell collector using FreeBSD base util
 The binary review below describes the earlier build. Recheck new binaries before redistribution.
 This review covers an earlier build on FreeBSD 14.5-RELEASE and 15.2-RELEASE,
 GENERIC amd64. The packaging revision adds notices and does not
-change C code. The original SMBXFS sources retain BSD-2-Clause. See ../LICENSE,
+change C code. The original SMBxFS sources retain BSD-2-Clause. See ../LICENSE,
 AUTHORS and THIRD_PARTY_NOTICES. Preserve those files with redistributions.
 
 ## Code emitted from headers
