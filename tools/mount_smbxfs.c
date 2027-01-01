@@ -22,15 +22,7 @@
 #include "nsmbrc.inc"
 #include "../kmod/x.h"
 
-static uint32_t
-local_id(const char *text)
-{
-	const char *error;
-	long long value = strtonum(text, 0, UINT32_MAX - 1, &error);
-	if (error)
-		errx(1, "invalid local ID: %s", text);
-	return value;
-}
+#include "local.inc"
 
 /* Translate a single mount(8) option into the short-option parser.
  * Reject unrecognised options instead of silently weakening a mount. */
@@ -41,13 +33,14 @@ mount_option(char *token, char **value)
 		const char *name;
 		int option;
 	} names[] = { { "public", 'a' }, { "uid", 'u' }, { "gid", 'g' },
+		{ "file_mode", 'f' }, { "dir_mode", 'd' },
 		{ "charset", 'C' }, { "vers", 'v' }, { "port", 'p' },
 		{ "persistent", 'P' }, { "durable", 'D' }, { "recover", 'R' },
 		{ "norecover", 'N' }, { "foreground", 'F' }, { "stdin", 'i' },
 		{ "lease", 'L' }, { "keep", 'H' }, { "mmap", 'M' },
 		{ "delay", 'W' }, { "ro", 'r' }, { "rw", 'w' }, { "nosuid", 0 },
 		{ "connections", 'c' }, { "sign", 's' }, { "seal", 'e' },
-		{ "readahead_kib", 'k' }, { "readahead_depth", 'd' },
+		{ "readahead_kib", 'k' }, { "readahead_depth", '4' },
 		{ "MaxReadSize", '1' }, { "MaxWriteSize", '2' },
 		{ "MaxTransactSize", '3' }, { "noexec", 0 } };
 
@@ -56,7 +49,7 @@ mount_option(char *token, char **value)
 		if (strcmp(name, names[i].name))
 			continue;
 		int option = names[i].option;
-		if (option && strchr("ugCvpckd123", option)) {
+		if (option && strchr("ugCvpckdf1234", option)) {
 			if (!token || !*token)
 				errx(1, "missing value for %s", name);
 		} else if (token)
@@ -90,10 +83,12 @@ usage(FILE *out)
 	    "Include the domain prefix if used. Keep one password per host and login.\n"
 	    "\n"
 	    "Access and connection:\n"
-	    "  -r / -w       Read-only / read-write (default). Local access is root-only.\n"
-	    "  -u UID        Set numeric local owner.\n"
-	    "  -g GID        Allow the numeric local group to read and traverse.\n"
-	    "  -a            Allow all local users to read and traverse.\n"
+	    "  -r / -w       Read-only / read-write (default). Inherit mount point permissions.\n"
+	    "  -u user       Local owner (name or UID, uid=).\n"
+	    "  -g group      Local group (name or GID, gid=).\n"
+	    "  -a            Add public read and traversal to inherited modes.\n"
+	    "  -f mode       Octal file mode (file_mode=).\n"
+	    "  -d mode       Octal directory mode (dir_mode=).\n"
 	    "  -i            Read password from stdin, bypassing ~/.nsmbrc.\n"
 	    "  -C charset    UTF-8 (default) or ISO-8859-1 for local filenames.\n"
 	    "  -p port       TCP port (default 445).\n"
@@ -201,7 +196,9 @@ main(int argc, char **argv)
 	}
 
 	struct xs_limits limits = { 0 };
-	struct xs_local local = { 0 };
+	struct xs_local local = { .uid = UINT32_MAX, .gid = UINT32_MAX };
+	struct stat st;
+	int file_mode = -1, dir_mode = -1, public_access = 0;
 	struct xs_bootstrap config = { 0 }, *bootstrap = &config;
 	char path[PATH_MAX];
 	int password_stdin = 0, leases = 0, option, mode = XS_RECOVER;
@@ -216,7 +213,7 @@ main(int argc, char **argv)
 	for (;;) {
 		if (!option_list) {
 			option =
-			    getopt(argc, argv, "o:aiHLMWRDPNFrwu:g:C:v:p:");
+			    getopt(argc, argv, "o:aiHLMWRDPNFrwu:g:f:d:C:v:p:");
 			if (option == -1)
 				break;
 			if (option == 'o')
@@ -245,7 +242,7 @@ main(int argc, char **argv)
 			break;
 		}
 		case 'k':
-		case 'd': {
+		case '4': {
 			const char *error;
 			long long n = strtonum(
 			    value, 1, option == 'k' ? 1024 : 8, &error);
@@ -279,14 +276,19 @@ main(int argc, char **argv)
 			readonly = option == 'r';
 			break;
 		case 'a':
-			local.everyone = 1;
+			public_access = 1;
 			break;
 		case 'u':
-			local.uid = local_id(value);
+			local.uid = local_id(value, 0);
 			break;
 		case 'g':
-			local.gid = local_id(value);
-			local.group_read = 1;
+			local.gid = local_id(value, 1);
+			break;
+		case 'f':
+			file_mode = parse_mode(value);
+			break;
+		case 'd':
+			dir_mode = parse_mode(value);
 			break;
 		case 'C':
 			if (!strcasecmp(value, "ISO-8859-1"))
@@ -365,6 +367,11 @@ main(int argc, char **argv)
 		    "mounting requires root privileges (see mount_smbxfs -h)");
 	if (!realpath(argv[3], path))
 		err(1, "realpath");
+	if (stat(path, &st) < 0)
+		err(1, "stat %s", path);
+	if (!S_ISDIR(st.st_mode))
+		errx(1, "%s is not a directory", path);
+	project_access(&local, &st, file_mode, dir_mode, public_access);
 	unsigned offer = allowed_dialects(version);
 	int has_limits = limits.read || limits.write || limits.transact;
 	if (has_limits)
@@ -407,8 +414,8 @@ main(int argc, char **argv)
 	 * the key itself. The kernel owns every socket from the first SYN. */
 	struct iovec options[] = { { "fstype", 7 }, { "smbxfs", 7 },
 		{ "fspath", 7 }, { path, strlen(path) + 1 },
-		{ has_limits ? "bootstrap118" : "bootstrap117",
-		    sizeof("bootstrap117") },
+		{ has_limits ? "bootstrap120c" : "bootstrap120",
+		    has_limits ? sizeof("bootstrap120c") : sizeof("bootstrap120") },
 		{ &bootstrap, sizeof(bootstrap) },
 		{ "limits118", sizeof("limits118") },
 		{ &limits, sizeof(limits) } };

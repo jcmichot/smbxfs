@@ -39,6 +39,8 @@
 .Op Fl aDFHiLMNPRWrw
 .Op Fl u Ar uid
 .Op Fl g Ar gid
+.Op Fl f Ar mode
+.Op Fl d Ar mode
 .Op Fl C Ar charset
 .Op Fl o Ar options
 .Op Fl p Ar port
@@ -102,16 +104,31 @@ All mounts use
 .Cm nosuid
 and
 .Cm noexec .
-Local access defaults to root only.
+Local ownership and permissions default to those of the mount point.
+A mode of 0777 permits writes by all local users through one remote account.
+For a manual mount via
+.Pa /etc/fstab
+use an entry like
+.Bd -literal -offset indent
+//user@nas/share /mnt/nas smbxfs rw,noauto,mountprog=/usr/local/bin/mount_smbxfs 0 0
+.Ed
 .Pp
 The utility accepts the following options.
 .Bl -tag -width "Fl v Ar version"
 .It Fl a
-Allow everyone to list directories and read files under the remote account.
+Add public read and traversal to inherited permissions, preserving write bits.
 .It Fl u Ar uid
-Set the numeric owner of every entry and grant owner access.
+Set the local owner by name or numeric UID.
 .It Fl g Ar gid
-Set the numeric group and grant group read and directory traversal.
+Set the local group by name or numeric GID.
+.It Fl f Ar mode
+Set octal file permissions from 0000 through 0777.
+This overrides the inherited file mode and
+.Fl a .
+.It Fl d Ar mode
+Set octal directory permissions from 0000 through 0777.
+By default, directories inherit file permissions with search added
+wherever read permission is set.
 .It Fl C Ar charset
 Use UTF-8 (default) or ISO-8859-1 for local filenames.
 .It Fl r
@@ -147,7 +164,7 @@ Omitted values follow the corresponding
 sysctl at window creation (initially 256 KiB and 4 requests).
 Read-ahead requires a read-only mount and a read lease on SMB 2.1 or later.
 .Pp
-Accept public, uid=N, gid=N, charset=NAME, port=N, vers=VERSION,
+Accept public, uid=USER, gid=GROUP, file_mode=MODE, dir_mode=MODE, charset=NAME, port=N, vers=VERSION,
 ro, rw, persistent, durable, recover, norecover, foreground, stdin, keep,
 lease, mmap and delay.
 .It Fl P

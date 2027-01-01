@@ -630,13 +630,7 @@ build_child_path(char *path, const char *parent, struct componentname *cn,
 static mode_t
 local_mode(const struct xs_local *local, int type)
 {
-	bool dir = type == VDIR;
-	mode_t mode = dir ? 0700 : 0600;
-	if (local->everyone)
-		mode |= dir ? 0055 : 0044;
-	else if (local->group_read)
-		mode |= dir ? 0050 : 0040;
-	return mode;
+	return type == VDIR ? local->dir_mode : local->file_mode;
 }
 
 static int
@@ -1143,11 +1137,11 @@ x_mount(struct mount *mp)
 		return error;
 	if (mp->mnt_flag & MNT_UPDATE)
 		return EOPNOTSUPP;
-	bool capped = vfs_getopt(mp->mnt_optnew, "bootstrap118", &option_data,
+	bool capped = vfs_getopt(mp->mnt_optnew, "bootstrap120c", &option_data,
 			  &size) == 0;
 	if ((!capped &&
 		vfs_getopt(
-		    mp->mnt_optnew, "bootstrap117", &option_data, &size)) ||
+		    mp->mnt_optnew, "bootstrap120", &option_data, &size)) ||
 	    size != sizeof(address))
 		return EINVAL;
 	memcpy(&address, option_data, sizeof(address));
@@ -1201,6 +1195,7 @@ x_mount(struct mount *mp)
 	    config->unc[sizeof(config->unc) - 1] ||
 	    config->local.uid == UINT32_MAX ||
 	    config->local.gid == UINT32_MAX ||
+	    config->local.file_mode > 0777 || config->local.dir_mode > 0777 ||
 	    ((config->mode & XS_MAP) && (config->mode & XS_DELAY))) {
 		error = EINVAL;
 		goto fail;

@@ -35,3 +35,9 @@ for opt in MaxReadSize=4095 MaxWriteSize=4294967296 MaxTransactSize=64k MaxReadS
     fi
     echo "$output" | grep -q 'expected one size'
 done
+
+# Invalid local permissions must fail before contacting a server.
+for mode in 0788 1000 07777 -1 +1 7x; do
+    output=$("$helper" -f "$mode" 2>&1) && exit 1
+    printf '%s\n' "$output" | grep -Eq 'octal mode|special mode bits'
+done

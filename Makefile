@@ -11,8 +11,8 @@ BUILD_HOST_OS!=	uname -s
 SMBXFS_VERSION!=	cat VERSION
 SHARED_SRC=	kmod/policy.c kmod/wire.c
 HELPER_SRC=	tools/mount_smbxfs.c tools/auth.c ${SHARED_SRC}
-HELPER_HDR=	VERSION tools/auth.h kmod/session.h kmod/x.h tools/nsmbrc.inc
-UNIT_TESTS=	tests/portable tests/credit tests/compound tests/ntlm_time tests/diagnostic tests/nsmbrc tests/shares tests/login_case tests/table
+HELPER_HDR=	VERSION tools/auth.h kmod/session.h kmod/x.h tools/nsmbrc.inc tools/local.inc
+UNIT_TESTS=	tests/local_access tests/portable tests/credit tests/compound tests/ntlm_time tests/diagnostic tests/nsmbrc tests/shares tests/login_case tests/table
 VM_TESTS=	tests/roundtrip tests/ops tests/locks tests/multilock tests/endlock \
 		tests/lockrate tests/lockcut tests/cache tests/bench \
 		tests/rate tests/edges tests/many tests/shared tests/cycle \
@@ -50,6 +50,7 @@ tests/portable: tests/portable.c ${SHARED_SRC} kmod/x.h
 	${CC} ${CPPFLAGS} -Ikmod ${CFLAGS} ${WARNINGS} -UNDEBUG \
 	    -o $@ tests/portable.c ${SHARED_SRC} ${LDFLAGS}
 
+tests/local_access: tools/local.inc kmod/session.h
 tests/table: tools/table.inc
 tests/login_case: tools/login_case.h kmod/discovery.h kmod/session.h
 tests/shares: tools/shares.inc tools/rap.inc kmod/x.h
@@ -63,7 +64,7 @@ tests/diagnostic: kmod/diagnostic.h kmod/x.h
 # They are never installed or run by this Makefile.
 tests: check ${VM_TESTS}
 
-.for prog in tests/table tests/login_case tests/shares tests/nsmbrc tests/credit tests/compound tests/ntlm_time tests/diagnostic ${VM_TESTS}
+.for prog in tests/local_access tests/table tests/login_case tests/shares tests/nsmbrc tests/credit tests/compound tests/ntlm_time tests/diagnostic ${VM_TESTS}
 ${prog}: ${prog}.c
 	${CC} ${CPPFLAGS} -Ikmod ${CFLAGS} -Wall -UNDEBUG \
 	    -o $@ ${prog}.c ${LDFLAGS}

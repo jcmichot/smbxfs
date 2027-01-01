@@ -10,7 +10,8 @@
 /* Local ownership is a projection of one remote identity. */
 struct xs_local {
 	uint32_t uid, gid;
-	uint8_t everyone, group_read, latin1, prefer_persistent;
+	uint16_t file_mode, dir_mode;
+	uint8_t latin1, prefer_persistent;
 };
 
 /* Optional per-mount ceilings in bytes. Zero inherits negotiation. */

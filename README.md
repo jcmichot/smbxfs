@@ -84,6 +84,29 @@ Automatic login selection can retry an account in lowercase and uppercase
 after a login rejection. Use `-U freebox` to send exactly that spelling and
 avoid additional attempts on servers with strict account lockout policies.
 
+## Mount from /etc/fstab
+
+Install and reload the matching kernel module and helper together. Unmount
+existing shares before unloading the old module. The private mount ABI changed.
+
+**Upgrade warning** — Review the underlying mount point before mounting.
+The owner, group and permissions now come from that directory. A mode of
+0777 allows every local user to write through the same SMB account if the
+server permits it. Use a root-owned 0700 directory for private access.
+To reproduce the former private defaults exactly, specify
+`uid=0,gid=0,file_mode=0600,dir_mode=0700`.
+
+Add one line to `/etc/fstab` and adjust the helper path for a custom prefix.
+
+```fstab
+//user@nas/share /mnt/nas smbxfs rw,noauto,mountprog=/usr/local/bin/mount_smbxfs 0 0
+```
+
+Run `mount /mnt/nas` as root. FreeBSD uses `mountprog` to invoke the
+helper and skips this entry during `mount -a`. Keep the remote password
+in `/root/.nsmbrc`. Append `,uid=alice,gid=staff,file_mode=0660,dir_mode=0770`
+to the options for a local group share. See [local access](docs/smbxfs.md#local-access-and-file-names).
+
 ## Mount a share
 
 ```text
@@ -123,7 +146,7 @@ Passwords retain their original case. Keep one password per host and login.
 | `-o sign` | Sign SMB2/3 traffic. File contents remain visible on the network. |
 | `-o seal` | Require SMB3 encryption, the SMB3 default. Choose either `sign` or `seal`. |
 | `-o connections=4` | Use 1 (default), 2 or 4 independent TCP sessions for SMB2/3 reads. |
-| `-o public` | Allow all local users to read and traverse the share using the mount identity. |
+| `-o public` | Add read and traversal to inherited permissions. Preserve write bits. |
 | `-o uid=1001,gid=1002,charset=UTF-8` | Set local ownership and filename encoding. |
 | `-N` | Disable automatic in-kernel recovery for this mount. |
 

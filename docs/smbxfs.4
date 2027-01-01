@@ -47,9 +47,8 @@ utility from the same source revision.
 Each mount uses one remote identity and one, two or four TCP connections.
 The utility imports a derived credential and exits after mounting.
 The kernel connects, negotiates a permitted dialect and authenticates.
-Access defaults to root only.
-The helper can project a local owner,
-group and public read permission.
+Local ownership and modes default to those of the mount point.
+The helper can override the owner, group, file mode and directory mode.
 The server enforces the permissions of the remote account.
 .Ss Dialects
 The protocol protection for file operations depends on the selected dialect.

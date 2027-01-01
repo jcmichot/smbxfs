@@ -2,7 +2,7 @@
 
 SMBxFS mounts a remote share on FreeBSD. One kernel module, `smbxfs.ko`,
 negotiates SMB1, SMB2 and SMB3 and authenticates with SPNEGO/NTLMv2.
-Each mount has one remote identity. Local access defaults to root only.
+Each mount has one remote identity. Local permissions default to those of the mount point.
 All mounts use `nosuid` and `noexec`.
 
 **Use an isolated lab, a trusted peer and disposable files.** The client
@@ -504,20 +504,25 @@ options fail. These examples are alternatives. Unmount between trials.
 
 | Helper | Mount option | Local effect |
 | --- | --- | --- |
-| -a | public | All users can read files and list and traverse directories. |
+| -a | public | Add read bits to inherited file mode before deriving directory permissions. |
 | -u 1001 | uid=1001 | Project every entry onto UID 1001, granting owner access. |
-| -g 1002 | gid=1002 | Project every entry onto GID 1002 and enable group read and traversal. |
+| -g 1002 | gid=1002 | Project every entry onto GID 1002. |
+| -f 0660 | file_mode=0660 | Override file permissions. |
+| -d 0770 | dir_mode=0770 | Override directory permissions. |
 | -C UTF-8 | charset=UTF-8 | Default local filename encoding. |
 | -C ISO-8859-1 | charset=ISO-8859-1 | Convert local Latin-1 components and directory entries. |
 | -r | ro | Make the entire mount read-only, including owner access. |
 | -P | persistent | Prefer persistent SMB3 locks and enable recovery and durability. |
 
 Only root mounts the share. All local users share the same remote account.
-UID and GID are numeric and apply to the entire tree. This does not map
-Windows SIDs or change remote ACLs. Files and directories default to
-0600/0700, become 0640/0750 with -g and 0644/0755 with -a.
-To share read access without granting any non-root write access, keep
-UID 0. Add ro to disable writes for everyone. Parent directories outside
+Local names and numeric IDs apply to the entire tree. The remote login
+never selects a local account. The helper inherits the owner, group and
+low nine mode bits of the underlying mount point before mounting.
+Directory mode defaults to file mode plus search permission for each
+class with read permission. Explicit modes (0000 through 0777) take
+precedence over public access. A 0777 mount point permits public writes.
+Use uid=0,gid=0,file_mode=0644,dir_mode=0755 for public reads with
+root-only writes. Use ro to disable writes for everyone. Parent directories outside
 the mount must also allow traversal.
 
 Names use UTF-16LE on the wire and UTF-8 internally. The charset option
