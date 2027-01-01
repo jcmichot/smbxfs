@@ -4,136 +4,155 @@
  * in one burst: both endpoints must be able to finish their sends.
  */
 
+static inline unsigned
+session_io_limit(const struct xmount *mount, bool writing)
+{
+	if (!mount->session.multi)
+		return mount->chunk;
+	return writing ? mount->session.max_write : mount->session.max_read;
+}
+
 /*
  * This bounded burst path is used without a multiplexing reader. The caller
  * retains the mount sx and a valid open for the entire transfer. One linear
  * allocation holds either the staged writes or the reassembled reads.
  */
 static int
-window_io(struct xmount *m, struct xhandle *f, struct uio *u, bool wr)
+window_io(
+    struct xmount *mount, struct xhandle *handle, struct uio *uio, bool writing)
 {
 	struct ticket jobs[XS_DEPTH];
-	const unsigned cmd = wr ? 9 : 8;
-	unsigned limit =
-	    m->session.multi ? MIN(wr ? m->session.max_write : m->session.max_read, X_LARGE) : m->chunk;
-	unsigned window = limit * XS_DEPTH;
-	uint8_t *data = malloc(window, M_SMBX, M_WAITOK);
-	int e = 0;
+	const unsigned command = writing ? 9 : 8;
+	const unsigned limit = MIN(session_io_limit(mount, writing), X_LARGE);
+	/* Size the staging area to this operation, including the final
+	 * read near EOF. Do not allocate an entire burst for a short I/O. */
+	if (!uio->uio_resid ||
+	    (!writing && (uint64_t)uio->uio_offset >= handle->size))
+		return 0;
+	unsigned buffer_size = MIN(limit * XS_DEPTH, uio->uio_resid);
+	if (!writing)
+		buffer_size = MIN(buffer_size, handle->size - uio->uio_offset);
+	uint8_t *data = malloc(buffer_size, M_SMBX, M_WAITOK);
+	int error = 0;
 
-	while (u->uio_resid && !e) {
-		if (!wr && (uint64_t)u->uio_offset >= f->size)
+	while (uio->uio_resid && !error) {
+		if (!writing && (uint64_t)uio->uio_offset >= handle->size)
 			break;
-		unsigned total = MIN(window, u->uio_resid);
-		if (!wr)
-			total = MIN(total, f->size - u->uio_offset);
-		if (wr) {
+		unsigned burst_size = MIN(buffer_size, uio->uio_resid);
+		if (!writing)
+			burst_size =
+			    MIN(burst_size, handle->size - uio->uio_offset);
+		if (writing) {
 			/* Fault in all user bytes before sending the first
 			 * write. */
-			struct uio *copy = cloneuio(u);
-			e = uiomove(data, total, copy);
-			freeuio(copy);
-			if (e)
+			error = stage_write_bytes(uio, data, burst_size);
+			if (error)
 				break;
 		}
-		memset(jobs, 0, sizeof(jobs));
+
 		unsigned sent = 0, count = 0;
 		/*
 		 * Record byte offsets independently of MessageId. A low credit
 		 * balance can reduce the size of the final request or end this
 		 * burst early.
 		 */
-		while (sent < total && count < XS_DEPTH && m->session.credits) {
-			struct ticket *t = &jobs[count];
-			t->offset = sent;
-			t->size = MIN(total - sent, limit);
-			if (m->session.credits == 1)
-				t->size = MIN(t->size, X_CHUNK);
-			int n = x_io(
-			    m->body, 0, f, wr, u->uio_offset + sent, t->size);
-			if (n < 0) {
-				e = -n;
+		while (sent < burst_size && count < XS_DEPTH &&
+		    mount->session.credits) {
+			struct ticket *request = &jobs[count];
+			memset(request, 0, sizeof(*request));
+			request->offset = sent;
+			request->size = MIN(burst_size - sent, limit);
+			if (mount->session.credits == 1)
+				request->size = MIN(request->size, X_CHUNK);
+			int length = x_io(mount->body, 0, handle, writing,
+			    uio->uio_offset + sent, request->size);
+			if (length < 0) {
+				error = -length;
 				goto lost;
 			}
-			if (wr) {
-				memcpy(m->body + n, data + sent, t->size);
-				n += t->size;
+			if (writing) {
+				memcpy(mount->body + length, data + sent,
+				    request->size);
+				length += request->size;
 			}
-			e = dispatch_one(m, cmd, n, xs_cost(t->size), t);
-			if (e)
+			error = dispatch_one(mount, command, length,
+			    xs_cost(request->size), request);
+			if (error)
 				goto lost;
 			count++;
-			sent += t->size;
+			sent += request->size;
 		}
 		if (!count) {
-			e = ENOTCONN;
+			error = ENOTCONN;
 			goto lost;
 		}
-		if (sent < total && !m->session.credits)
+		if (sent < burst_size && !mount->session.credits)
 			atomic_add_int(&throttled, 1);
 		if (count > 1)
 			atomic_add_int(&batches, 1);
-		unsigned high = atomic_load_acq_int(&peak);
-		while (high < count && !atomic_cmpset_int(&peak, high, count))
-			high = atomic_load_acq_int(&peak);
+		record_peak(&peak, count);
 
 		/* Drain every final reply, including failures. Do not move the
 		 * caller's uio past a hole when replies arrive out of order. */
 		for (unsigned i = 0; i < count; i++) {
-			unsigned index, len, start;
-			e = collect_one(m, cmd, jobs, count, &index, &len);
-			if (e)
+			unsigned index, reply_size, data_offset;
+			error = collect_one(
+			    mount, command, jobs, count, &index, &reply_size);
+			if (error)
 				goto lost;
 			if (index != i)
 				atomic_add_int(&reordered, 1);
-			struct ticket *t = &jobs[index];
-			t->error = nt_error(m->status);
-			if (t->error)
+			struct ticket *request = &jobs[index];
+			request->error = nt_error(mount->status);
+			if (request->error)
 				continue;
-			int n = x_done(m->body, len, 0, wr, t->size, &start);
-			if (n < 0) {
-				e = -n;
+			int length = x_done(mount->body, reply_size, 0, writing,
+			    request->size, &data_offset);
+			if (length < 0) {
+				error = -length;
 				goto lost;
 			}
-			t->transferred = n;
-			if (!wr)
-				memcpy(data + t->offset, m->body + start, n);
+			request->transferred = length;
+			if (!writing)
+				memcpy(data + request->offset,
+				    mount->body + data_offset, length);
 		}
 		/*
 		 * Only the contiguous successful prefix can be reported to VFS.
 		 * Later writes may still have reached the server and must never
 		 * be resubmitted here.
 		 */
-		unsigned valid = 0;
+		unsigned confirmed = 0;
 		for (unsigned i = 0; i < count; i++) {
-			struct ticket *t = &jobs[i];
-			e = t->error;
-			if (e)
+			struct ticket *request = &jobs[i];
+			error = request->error;
+			if (error)
 				break;
-			valid += t->transferred;
-			if (t->transferred < t->size) {
-				if (wr)
-					e = EIO;
+			confirmed += request->transferred;
+			if (request->transferred < request->size) {
+				if (writing)
+					error = EIO;
 				break;
 			}
 		}
-		if (wr)
-			advance_write(u, valid);
-		else if (valid) {
-			int copyerr = uiomove(data, valid, u);
-			if (copyerr)
-				e = copyerr;
+		if (writing)
+			advance_write(uio, confirmed);
+		else if (confirmed) {
+			int copy_error = uiomove(data, confirmed, uio);
+			if (copy_error)
+				error = copy_error;
 		}
-		if (valid != sent)
+		if (confirmed != sent)
 			break;
 	}
 	free(data, M_SMBX);
-	return e;
+	return error;
 
 lost:
 	/* Discard the connection on framing loss. Never retry a write. */
-	m->dead = true;
-	m->valid = 0;
-	request_session(m);
+	mount->dead = true;
+	mount->valid = 0;
+	request_session(mount);
 	free(data, M_SMBX);
-	return e;
+	return error;
 }

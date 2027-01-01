@@ -5,47 +5,62 @@
  * name as UTF-8 and probe a different share by mistake.
  */
 static int
-decode_rap(const uint8_t *b, size_t len, void (*show)(const struct share *))
+decode_rap(const uint8_t *reply, size_t reply_bytes,
+    void (*show)(const struct share *))
 {
-	if (len < 23 || b[0] != 10 || b[19] || le16dec(b + 21) != len - 23)
+	if (reply_bytes < 23 || reply[0] != 10 || reply[19] ||
+	    le16dec(reply + 21) != reply_bytes - 23)
 		return EPROTO;
-	unsigned pc = le16dec(b + 7), po = le16dec(b + 9);
-	unsigned dc = le16dec(b + 13), off = le16dec(b + 15);
-	if (pc != le16dec(b + 1) || dc != le16dec(b + 3) ||
-	    le16dec(b + 11) || le16dec(b + 17))
+	/* The wire offsets include the 32-byte SMB1 header, while the
+	 * input span starts immediately after that header. */
+	unsigned parameter_bytes = le16dec(reply + 7),
+		 parameter_offset = le16dec(reply + 9);
+	unsigned data_bytes = le16dec(reply + 13),
+		 data_offset = le16dec(reply + 15);
+	if (parameter_bytes != le16dec(reply + 1) ||
+	    data_bytes != le16dec(reply + 3) || le16dec(reply + 11) ||
+	    le16dec(reply + 17))
 		return EOVERFLOW;
-	if (pc < 4 || po < 55 || po - 32 + pc > len)
+	if (parameter_bytes < 4 || parameter_offset < 55 ||
+	    parameter_offset - 32 + parameter_bytes > reply_bytes)
 		return EPROTO;
-	const uint8_t *p = b + (po - 32);
-	switch (le16dec(p)) {
-	case 0: break;
-	case 5: return EACCES;
-	case 234: return EOVERFLOW;
-	default: return EIO;
+	const uint8_t *parameters = reply + (parameter_offset - 32);
+	switch (le16dec(parameters)) {
+	case 0:
+		break;
+	case 5:
+		return EACCES;
+	case 234:
+		return EOVERFLOW;
+	default:
+		return EIO;
 	}
-	if (pc < 8)
+	if (parameter_bytes < 8)
 		return EPROTO;
-	unsigned count = le16dec(p + 4), converter = le16dec(p + 2);
-	if (count < le16dec(p + 6))
+	unsigned count = le16dec(parameters + 4),
+		 converter = le16dec(parameters + 2);
+	if (count < le16dec(parameters + 6))
 		return EOVERFLOW;
-	if (count != le16dec(p + 6) || count > dc / 20 ||
-	    (dc && (off < po + pc || off - 32 + dc > len)))
+	if (count != le16dec(parameters + 6) || count > data_bytes / 20 ||
+	    (data_bytes &&
+		(data_offset < parameter_offset + parameter_bytes ||
+		    data_offset - 32 + data_bytes > reply_bytes)))
 		return EPROTO;
 	if (!count)
 		return 0;
-	const uint8_t *data = b + (off - 32);
+	const uint8_t *data = reply + (data_offset - 32);
 	struct share *rows = calloc(count, sizeof(*rows));
 	if (!rows)
 		return ENOMEM;
-	int e = EPROTO;
+	int error = EPROTO;
 	for (unsigned i = 0; i < count; i++) {
-		const uint8_t *row = data + 20*i;
-		const uint8_t *end = memchr(row, 0, 13);
-		if (!end || end == row)
+		const uint8_t *row = data + 20 * i;
+		const uint8_t *name_end = memchr(row, 0, 13);
+		if (!name_end || name_end == row)
 			goto done;
-		for (const uint8_t *c = row; c < end; c++)
-			if (*c >= 128) {
-				e = EILSEQ;
+		for (const uint8_t *byte = row; byte < name_end; byte++)
+			if (*byte >= 128) {
+				error = EILSEQ;
 				goto done;
 			}
 		rows[i].name = (char *)row;
@@ -53,16 +68,22 @@ decode_rap(const uint8_t *b, size_t len, void (*show)(const struct share *))
 		if (rows[i].type & 0x8000)
 			rows[i].type = (rows[i].type & 0x7fff) | 0x80000000u;
 		if (le32dec(row + 16)) {
-			uint16_t pos = le16dec(row + 16) - converter;
-			if (pos < count * 20 || pos >= dc || !memchr(data + pos, 0, dc - pos))
+			/* RAP relocates a 16-bit pointer relative to converter.
+			 * Its target must follow the fixed array of share
+			 * records. */
+			uint16_t comment_offset = le16dec(row + 16) - converter;
+			if (comment_offset < count * 20 ||
+			    comment_offset >= data_bytes ||
+			    !memchr(data + comment_offset, 0,
+				data_bytes - comment_offset))
 				goto done;
-			rows[i].comment = (char *)data + pos;
+			rows[i].comment = (char *)data + comment_offset;
 		}
 	}
 	for (unsigned i = 0; i < count; i++)
 		show(&rows[i]);
-	e = 0;
+	error = 0;
 done:
 	free(rows);
-	return e;
+	return error;
 }

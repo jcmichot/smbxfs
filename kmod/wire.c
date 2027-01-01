@@ -12,45 +12,55 @@
  * encodings.
  */
 int
-x_utf16(uint8_t *dst, const unsigned char *s)
+x_utf16(uint8_t *dst, const unsigned char *input)
 {
-	int n = 0;
-	while (*s) {
-		uint32_t c = *s++, min = 0;
-		int extra = 0;
-		if (c >= 0xf0 && c <= 0xf4) {
-			extra = 3;
-			min = 65536;
-			c &= 7;
-		} else if (c >= 0xe0 && c < 0xf0) {
-			extra = 2;
-			min = 2048;
-			c &= 15;
-		} else if (c >= 0xc2 && c < 0xe0) {
-			extra = 1;
-			min = 128;
-			c &= 31;
-		} else if (c >= 128)
+	int written = 0;
+	while (*input) {
+		/* Most path components are ASCII. Avoid the multibyte decoder
+		 * for these bytes, including separators between components. */
+		if (*input < 0x80) {
+			if (written > X_MAX - 128)
+				return -ENAMETOOLONG;
+			le16enc(dst + written, *input++);
+			written += 2;
+			continue;
+		}
+		uint32_t codepoint = *input++, minimum = 0;
+		int continuations = 0;
+		if (codepoint >= 0xf0 && codepoint <= 0xf4) {
+			continuations = 3;
+			minimum = 65536;
+			codepoint &= 7;
+		} else if (codepoint >= 0xe0 && codepoint < 0xf0) {
+			continuations = 2;
+			minimum = 2048;
+			codepoint &= 15;
+		} else if (codepoint >= 0xc2 && codepoint < 0xe0) {
+			continuations = 1;
+			minimum = 128;
+			codepoint &= 31;
+		} else
 			return -EILSEQ;
-		while (extra--) {
-			if ((*s & 0xc0) != 0x80)
+		while (continuations--) {
+			if ((*input & 0xc0) != 0x80)
 				return -EILSEQ;
-			c = (c << 6) | (*s++ & 63);
+			codepoint = (codepoint << 6) | (*input++ & 63);
 		}
-		if (c < min || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff))
+		if (codepoint < minimum || codepoint > 0x10ffff ||
+		    (codepoint >= 0xd800 && codepoint <= 0xdfff))
 			return -EILSEQ;
-		if (n > X_MAX - 128)
+		if (written > X_MAX - 128)
 			return -ENAMETOOLONG;
-		if (c >= 65536) {
-			c -= 65536;
-			le16enc(dst + n, 0xd800 | (c >> 10));
-			n += 2;
-			c = 0xdc00 | (c & 1023);
+		if (codepoint >= 65536) {
+			codepoint -= 65536;
+			le16enc(dst + written, 0xd800 | (codepoint >> 10));
+			written += 2;
+			codepoint = 0xdc00 | (codepoint & 1023);
 		}
-		le16enc(dst + n, c);
-		n += 2;
+		le16enc(dst + written, codepoint);
+		written += 2;
 	}
-	return n;
+	return written;
 }
 
 /*
@@ -60,33 +70,35 @@ x_utf16(uint8_t *dst, const unsigned char *s)
  * used to open the root.
  */
 int
-x_open(uint8_t *b, int legacy, const char *path, unsigned access, unsigned disp)
+x_open(uint8_t *body, int legacy, const char *path, unsigned access,
+    unsigned disposition)
 {
-	memset(b, 0, 60);
-	int n = x_utf16(b + (legacy ? 52 : 56), (const unsigned char *)path);
-	if (n < 0)
-		return n;
+	memset(body, 0, 60);
+	int name_bytes =
+	    x_utf16(body + (legacy ? 52 : 56), (const unsigned char *)path);
+	if (name_bytes < 0)
+		return name_bytes;
 	if (legacy) {
-		b[0] = 24;
-		b[1] = 0xff;
-		le16enc(b + 6, n);
-		le32enc(b + 16, access);
-		le32enc(b + 32, 7);
-		le32enc(b + 36, disp);
-		le32enc(b + 44, 2);
-		b[48] = 3;
-		le16enc(b + 49, n + 3);
-		le16enc(b + 52 + n, 0);
-		return 54 + n;
+		body[0] = 24;
+		body[1] = 0xff;
+		le16enc(body + 6, name_bytes);
+		le32enc(body + 16, access);
+		le32enc(body + 32, 7);
+		le32enc(body + 36, disposition);
+		le32enc(body + 44, 2);
+		body[48] = 3;
+		le16enc(body + 49, name_bytes + 3);
+		le16enc(body + 52 + name_bytes, 0);
+		return 54 + name_bytes;
 	}
-	le16enc(b, 57);
-	le32enc(b + 4, 2);
-	le32enc(b + 24, access);
-	le32enc(b + 32, 7);
-	le32enc(b + 36, disp);
-	le16enc(b + 44, 120);
-	le16enc(b + 46, n);
-	return 56 + (n ? n : 1);
+	le16enc(body, 57);
+	le32enc(body + 4, 2);
+	le32enc(body + 24, access);
+	le32enc(body + 32, 7);
+	le32enc(body + 36, disposition);
+	le16enc(body + 44, 120);
+	le16enc(body + 46, name_bytes);
+	return 56 + (name_bytes ? name_bytes : 1);
 }
 
 /*
@@ -94,25 +106,26 @@ x_open(uint8_t *b, int legacy, const char *path, unsigned access, unsigned disp)
  * Reject a length outside the range of signed off_t.
  */
 int
-x_opened(const uint8_t *b, size_t n, int legacy, struct xhandle *f)
+x_opened(
+    const uint8_t *body, size_t body_size, int legacy, struct xhandle *handle)
 {
-	memset(f, 0, sizeof(*f));
+	memset(handle, 0, sizeof(*handle));
 	if (legacy) {
-		if (n < 71 || b[0] < 34)
+		if (body_size < 71 || body[0] < 34)
 			return EPROTO;
-		memcpy(f->id, b + 6, 2);
-		f->size = le64dec(b + 56);
-		f->modified = le64dec(b + 28);
-		f->attrs = le32dec(b + 44);
+		memcpy(handle->id, body + 6, 2);
+		handle->size = le64dec(body + 56);
+		handle->modified = le64dec(body + 28);
+		handle->attrs = le32dec(body + 44);
 	} else {
-		if (n < 88 || le16dec(b) != 89)
+		if (body_size < 88 || le16dec(body) != 89)
 			return EPROTO;
-		memcpy(f->id, b + 64, 16);
-		f->size = le64dec(b + 48);
-		f->modified = le64dec(b + 24);
-		f->attrs = le32dec(b + 56);
+		memcpy(handle->id, body + 64, 16);
+		handle->size = le64dec(body + 48);
+		handle->modified = le64dec(body + 24);
+		handle->attrs = le32dec(body + 56);
 	}
-	return f->size >> 63 ? EOVERFLOW : 0;
+	return handle->size >> 63 ? EOVERFLOW : 0;
 }
 
 /*
@@ -121,38 +134,38 @@ x_opened(const uint8_t *b, size_t n, int legacy, struct xhandle *f)
  * includes its 64-byte header. Both dialect families request write-through.
  */
 int
-x_io(uint8_t *b, int legacy, const struct xhandle *f, int wr, uint64_t off,
-    unsigned count)
+x_io(uint8_t *body, int legacy, const struct xhandle *handle, int writing,
+    uint64_t offset, unsigned count)
 {
 	if (!count || count > (legacy ? X_CHUNK : XS_MAX_IO))
 		return -EINVAL;
-	memset(b, 0, 64);
+	memset(body, 0, 64);
 	if (legacy) {
-		b[0] = wr ? 14 : 12;
-		b[1] = 0xff;
-		memcpy(b + 5, f->id, 2);
-		le32enc(b + 7, off);
-		if (!wr) {
-			le16enc(b + 11, count);
-			le32enc(b + 21, off >> 32);
+		body[0] = writing ? 14 : 12;
+		body[1] = 0xff;
+		memcpy(body + 5, handle->id, 2);
+		le32enc(body + 7, offset);
+		if (!writing) {
+			le16enc(body + 11, count);
+			le32enc(body + 21, offset >> 32);
 			return 27;
 		}
-		le16enc(b + 15, 1); /* write through */
-		le16enc(b + 21, count);
-		le16enc(b + 23, 64);
-		le32enc(b + 25, off >> 32);
-		le16enc(b + 29, count + 1);
+		le16enc(body + 15, 1); /* write through */
+		le16enc(body + 21, count);
+		le16enc(body + 23, 64);
+		le32enc(body + 25, offset >> 32);
+		le16enc(body + 29, count + 1);
 		return 32;
 	}
-	le16enc(b, 49);
-	le32enc(b + 4, count);
-	le64enc(b + 8, off);
-	memcpy(b + 16, f->id, 16);
-	if (wr) {
-		le16enc(b + 2, 112);
-		le32enc(b + 44, 1);
+	le16enc(body, 49);
+	le32enc(body + 4, count);
+	le64enc(body + 8, offset);
+	memcpy(body + 16, handle->id, 16);
+	if (writing) {
+		le16enc(body + 2, 112);
+		le32enc(body + 44, 1);
 	}
-	return wr ? 48 : 49;
+	return writing ? 48 : 49;
 }
 
 /*
@@ -162,33 +175,35 @@ x_io(uint8_t *b, int legacy, const struct xhandle *f, int wr, uint64_t off,
  * whether it denotes EOF or a failed write.
  */
 int
-x_done(const uint8_t *b, size_t n, int legacy, int wr, unsigned requested,
-    unsigned *start)
+x_done(const uint8_t *body, size_t body_size, int legacy, int writing,
+    unsigned requested, unsigned *start)
 {
-	unsigned count, off = 0;
+	unsigned count, offset = 0;
 	if (legacy) {
-		if (n < (wr ? 15u : 27u) || b[0] != (wr ? 6 : 12))
+		if (body_size < (writing ? 15u : 27u) ||
+		    body[0] != (writing ? 6 : 12))
 			return -EPROTO;
-		count = le16dec(b + (wr ? 5 : 11));
-		if (!wr) {
-			off = le16dec(b + 13);
-			if (off < 59 || le16dec(b + 15))
+		count = le16dec(body + (writing ? 5 : 11));
+		if (!writing) {
+			offset = le16dec(body + 13);
+			if (offset < 59 || le16dec(body + 15))
 				return -EPROTO;
-			off -= 32;
+			offset -= 32;
 		}
 	} else {
-		if (n < 16 || le16dec(b) != 17)
+		if (body_size < 16 || le16dec(body) != 17)
 			return -EPROTO;
-		count = le32dec(b + 4);
-		if (!wr) {
-			if (b[2] < 80)
+		count = le32dec(body + 4);
+		if (!writing) {
+			if (body[2] < 80)
 				return -EPROTO;
-			off = b[2] - 64;
+			offset = body[2] - 64;
 		}
 	}
-	if (count > requested || (!wr && (off > n || count > n - off)))
+	if (count > requested ||
+	    (!writing && (offset > body_size || count > body_size - offset)))
 		return -EPROTO;
-	*start = off;
+	*start = offset;
 	return (int)count;
 }
 
@@ -197,17 +212,17 @@ x_done(const uint8_t *b, size_t n, int legacy, int wr, unsigned requested,
  * can supply the all-ones placeholder for the preceding CREATE.
  */
 int
-x_close(uint8_t *b, int legacy, const struct xhandle *f)
+x_close(uint8_t *body, int legacy, const struct xhandle *handle)
 {
-	memset(b, 0, 24);
+	memset(body, 0, 24);
 	if (legacy) {
-		b[0] = 3;
-		memcpy(b + 1, f->id, 2);
-		le32enc(b + 3, 0xffffffff);
+		body[0] = 3;
+		memcpy(body + 1, handle->id, 2);
+		le32enc(body + 3, 0xffffffff);
 		return 9;
 	}
-	le16enc(b, 24);
-	memcpy(b + 8, f->id, 16);
+	le16enc(body, 24);
+	memcpy(body + 8, handle->id, 16);
 	return 24;
 }
 
@@ -217,24 +232,24 @@ x_close(uint8_t *b, int legacy, const struct xhandle *f)
  * context itself. Zero the padding because it participates in signing.
  */
 int
-x_lease(uint8_t *b, int n, const uint8_t *key)
+x_lease(uint8_t *body, int body_size, const uint8_t *key)
 {
-	if (n < 57 || n > X_MAX - 64)
+	if (body_size < 57 || body_size > X_MAX - 64)
 		return -EINVAL;
-	int pos = (n + 7) & ~7;
-	uint8_t *c = b + pos;
-	memset(b + n, 0, pos - n + 56);
-	b[3] = 0xff;
-	le32enc(b + 48, pos + 64);
-	le32enc(b + 52, 56);
-	le16enc(c + 4, 16);
-	le16enc(c + 6, 4);
-	le16enc(c + 10, 24);
-	le32enc(c + 12, 32);
-	memcpy(c + 16, "RqLs", 4);
-	memcpy(c + 24, key, 16);
-	le32enc(c + 40, 1);
-	return pos + 56;
+	int context_offset = (body_size + 7) & ~7;
+	uint8_t *context = body + context_offset;
+	memset(body + body_size, 0, context_offset - body_size + 56);
+	body[3] = 0xff;
+	le32enc(body + 48, context_offset + 64);
+	le32enc(body + 52, 56);
+	le16enc(context + 4, 16);
+	le16enc(context + 6, 4);
+	le16enc(context + 10, 24);
+	le32enc(context + 12, 32);
+	memcpy(context + 16, "RqLs", 4);
+	memcpy(context + 24, key, 16);
+	le32enc(context + 40, 1);
+	return context_offset + 56;
 }
 
 /*
@@ -243,29 +258,34 @@ x_lease(uint8_t *b, int n, const uint8_t *key)
  * malformed or unfamiliar context disables reuse.
  */
 int
-x_granted(const uint8_t *b, size_t n, const uint8_t *key)
+x_granted(const uint8_t *body, size_t body_size, const uint8_t *key)
 {
-	if (n < 88 || b[2] != 0xff)
+	if (body_size < 88 || body[2] != 0xff)
 		return 0;
-	uint32_t pos = le32dec(b + 80), len = le32dec(b + 84);
-	if (pos < 152 || pos - 64 > n || len > n - (pos - 64))
+	uint32_t offset = le32dec(body + 80), remaining = le32dec(body + 84);
+	if (offset < 152 || offset - 64 > body_size ||
+	    remaining > body_size - (offset - 64))
 		return 0;
-	const uint8_t *c = b + pos - 64;
-	while (len >= 16) {
-		uint32_t next = le32dec(c);
-		uint32_t limit = next ? next : len;
-		uint16_t name = le16dec(c + 4), data = le16dec(c + 10);
-		if (limit > len || limit < 16 || (next & 7))
+	const uint8_t *context = body + offset - 64;
+	while (remaining >= 16) {
+		uint32_t next = le32dec(context);
+		uint32_t limit = next ? next : remaining;
+		uint16_t name_offset = le16dec(context + 4),
+			 data_offset = le16dec(context + 10);
+		if (limit > remaining || limit < 16 || (next & 7))
 			return 0;
-		if (name >= 16 && name + 4u <= limit && le16dec(c + 6) == 4 &&
-		    !memcmp(c + name, "RqLs", 4) && data >= 16 &&
-		    data + 32u <= limit && le32dec(c + 12) == 32 &&
-		    !memcmp(c + data, key, 16) && le32dec(c + data + 16) == 1)
+		if (name_offset >= 16 && name_offset + 4u <= limit &&
+		    le16dec(context + 6) == 4 &&
+		    !memcmp(context + name_offset, "RqLs", 4) &&
+		    data_offset >= 16 && data_offset + 32u <= limit &&
+		    le32dec(context + 12) == 32 &&
+		    !memcmp(context + data_offset, key, 16) &&
+		    le32dec(context + data_offset + 16) == 1)
 			return 1;
 		if (!next)
 			break;
-		c += next;
-		len -= next;
+		context += next;
+		remaining -= next;
 	}
 	return 0;
 }

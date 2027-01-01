@@ -55,14 +55,14 @@ mount_option(char *token, char **value)
 	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
 		if (strcmp(name, names[i].name))
 			continue;
-		int ch = names[i].option;
-		if (ch && strchr("ugCvpckd123", ch)) {
+		int option = names[i].option;
+		if (option && strchr("ugCvpckd123", option)) {
 			if (!token || !*token)
 				errx(1, "missing value for %s", name);
 		} else if (token)
 			errx(1, "unexpected value for %s", name);
 		*value = token;
-		return ch;
+		return option;
 	}
 	errx(1, "unknown mount option");
 }
@@ -121,12 +121,72 @@ usage(FILE *out)
 	    out);
 }
 
+static unsigned
+allowed_dialects(const char *version)
+{
+	char allowed[X_NAMES];
+	size_t size = sizeof(allowed);
+	unsigned allowed_mask, requested_bit;
+	/*
+	 * Reject a disallowed or multi-dialect override before prompting.
+	 * The kernel checks the policy again at mount time. Its active-mount
+	 * index uses the same bit order as the shared parser.
+	 */
+	static const char policy[] = "vfs.smbxfs.allowed_dialects";
+	if (sysctlbyname(policy, allowed, &size, NULL, 0) == -1) {
+		/* ENOENT here concerns the kernel interface, not the
+		 * mountpoint. */
+		if (errno == ENOENT)
+			errx(1,
+			    "kernel module smbxfs.ko not loaded or incompatible "
+			    "(missing sysctl %s)\n"
+			    "Check with 'kldstat -n smbxfs.ko'. "
+			    "If absent, load the matching module with 'kldload smbxfs'.",
+			    policy);
+		err(1, "sysctl %s", policy);
+	}
+	if (x_parse(allowed, &allowed_mask))
+		errx(1, "invalid kernel policy");
+	unsigned offer = allowed_mask;
+
+	if (strcmp(version, "auto") != 0) {
+		if (x_parse(version, &requested_bit) ||
+		    (requested_bit & (requested_bit - 1)) ||
+		    !(requested_bit & allowed_mask))
+			errx(1, "unsupported or forbidden dialect");
+		offer = requested_bit;
+	}
+	return offer;
+}
+
+static void
+prepare_credentials(
+    struct xs_bootstrap *config, const char *host, int password_stdin)
+{
+	char password[1024];
+	int found = password_stdin ?
+	    0 :
+	    rc_password(host, config->identity, password, sizeof(password));
+	if (found < 0)
+		err(1,
+		    "~/.nsmbrc (expected private regular file, mode 0600 or 0400)");
+	if (!found &&
+	    !readpassphrase(password_stdin ? "" : "SMB password: ", password,
+		sizeof(password), password_stdin ? RPP_STDIN : RPP_REQUIRE_TTY))
+		err(1, "password");
+	int error = xs_prepare_key(config, password);
+	explicit_bzero(password, sizeof(password));
+	if (error)
+		errx(1, "invalid credentials or key derivation failed");
+}
+
 int
 main(int argc, char **argv)
 {
-	/* Report the executable version even when the kernel module is absent. */
-	if (argc == 2 && (!strcmp(argv[1], "-V") ||
-	    !strcmp(argv[1], "--version"))) {
+	/* Report the executable version even when the kernel module is absent.
+	 */
+	if (argc == 2 &&
+	    (!strcmp(argv[1], "-V") || !strcmp(argv[1], "--version"))) {
 		puts("mount_smbxfs " SMBXFS_VERSION);
 		return 0;
 	}
@@ -134,83 +194,89 @@ main(int argc, char **argv)
 		usage(stderr);
 		return 1;
 	}
-	if (argc == 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
+	if (argc == 2 &&
+	    (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
 		usage(stdout);
 		return 0;
 	}
 
 	struct xs_limits limits = { 0 };
 	struct xs_local local = { 0 };
-	struct xs_bootstrap b = { 0 }, *bootstrap = &b;
-	char path[PATH_MAX], password[1024], allowed[X_NAMES];
-	size_t size = sizeof(allowed);
-	unsigned mask, bit;
-	int input = 0, leases = 0, ch, mode = XS_RECOVER;
-	int disabled = 0;
-	b.connections = 1;
+	struct xs_bootstrap config = { 0 }, *bootstrap = &config;
+	char path[PATH_MAX];
+	int password_stdin = 0, leases = 0, option, mode = XS_RECOVER;
+	int recovery_disabled = 0;
+	config.connections = 1;
 	struct rlimit zero = { 0, 0 };
 	if (setrlimit(RLIMIT_CORE, &zero))
 		err(1, "disable core dumps");
 	const char *port = "445", *version = "auto";
 	int readonly = 0;
-	char *list = NULL, *value;
+	char *option_list = NULL, *value;
 	for (;;) {
-		if (!list) {
-			ch = getopt(argc, argv, "o:aiHLMWRDPNFrwu:g:C:v:p:");
-			if (ch == -1)
+		if (!option_list) {
+			option =
+			    getopt(argc, argv, "o:aiHLMWRDPNFrwu:g:C:v:p:");
+			if (option == -1)
 				break;
-			if (ch == 'o')
-				list = optarg;
+			if (option == 'o')
+				option_list = optarg;
 			value = optarg;
 		}
-		if (list)
-			ch = mount_option(strsep(&list, ","), &value);
-		switch (ch) {
+		if (option_list)
+			option =
+			    mount_option(strsep(&option_list, ","), &value);
+		switch (option) {
 		case 0:
 			break;
 		case '1':
 		case '2':
 		case '3': {
-			uint32_t *field = ch == '1' ? &limits.read :
-			    ch == '2' ? &limits.write : &limits.transact;
+			uint32_t *field = option == '1' ? &limits.read :
+			    option == '2'		? &limits.write :
+							  &limits.transact;
 			const char *error;
 			long long n = strtonum(value, 4096, UINT32_MAX, &error);
-			if (*field || error || value[strspn(value, "0123456789")])
-				errx(1, "expected one size per option, 4096..4294967295 bytes");
+			if (*field || error ||
+			    value[strspn(value, "0123456789")])
+				errx(1,
+				    "expected one size per option, 4096..4294967295 bytes");
 			*field = (uint32_t)n;
 			break;
 		}
 		case 'k':
 		case 'd': {
 			const char *error;
-			long long n = strtonum(value, 1, ch == 'k' ? 1024 : 8, &error);
+			long long n = strtonum(
+			    value, 1, option == 'k' ? 1024 : 8, &error);
 
 			if (error || value[strspn(value, "0123456789")] ||
-			    (ch == 'k' && n % 64))
-				errx(1, "%s", ch == 'k' ?
-				    "readahead_kib must be 64..1024 in steps of 64" :
-				    "readahead_depth must be 1..8");
-			if (ch == 'k')
-				b.read_kib = n;
+			    (option == 'k' && n % 64))
+				errx(1, "%s",
+				    option == 'k' ?
+					"readahead_kib must be 64..1024 in steps of 64" :
+					"readahead_depth must be 1..8");
+			if (option == 'k')
+				config.read_kib = n;
 			else
-				b.read_depth = n;
+				config.read_depth = n;
 			break;
 		}
 		case 'c':
 			if (strcmp(value, "1") && strcmp(value, "2") &&
 			    strcmp(value, "4"))
 				errx(1, "connections must be 1, 2 or 4");
-			b.connections = value[0] - '0';
+			config.connections = value[0] - '0';
 			break;
 		case 's':
 		case 'e':
-			if (b.protection)
+			if (config.protection)
 				errx(1, "choose sign or seal once");
-			b.protection = ch == 's' ? XS_SIGN : XS_SEAL;
+			config.protection = option == 's' ? XS_SIGN : XS_SEAL;
 			break;
 		case 'r':
 		case 'w':
-			readonly = ch == 'r';
+			readonly = option == 'r';
 			break;
 		case 'a':
 			local.everyone = 1;
@@ -235,7 +301,7 @@ main(int argc, char **argv)
 			mode |= XS_RECOVER | XS_DURABLE;
 			break;
 		case 'i':
-			input = 1;
+			password_stdin = 1;
 			break;
 		case 'H':
 			mode |= XS_KEEP;
@@ -250,14 +316,15 @@ main(int argc, char **argv)
 			mode |= XS_DELAY;
 			break;
 		case 'F':
-			/* Compatibility alias. No foreground process is needed. */
-			disabled = 0;
+			/* Compatibility alias. No foreground process is needed.
+			 */
+			recovery_disabled = 0;
 			break;
 		case 'N':
-			disabled = 1;
+			recovery_disabled = 1;
 			break;
 		case 'R':
-			disabled = 0;
+			recovery_disabled = 0;
 			break;
 		case 'L':
 			leases = 1;
@@ -272,7 +339,7 @@ main(int argc, char **argv)
 			return 1;
 		}
 	}
-	if (disabled) {
+	if (recovery_disabled) {
 		if (local.prefer_persistent)
 			errx(1, "persistent requires recovery");
 		mode &= ~XS_RECOVER;
@@ -294,37 +361,13 @@ main(int argc, char **argv)
 		return 1;
 	}
 	if (getuid() != 0)
-		errx(1, "mounting requires root privileges (see mount_smbxfs -h)");
+		errx(1,
+		    "mounting requires root privileges (see mount_smbxfs -h)");
 	if (!realpath(argv[3], path))
 		err(1, "realpath");
-	/*
-	 * Reject a disallowed or multi-dialect override before prompting.
-	 * The kernel checks the policy again at mount time. Its active-mount
-	 * index uses the same bit order as the shared parser.
-	 */
-	static const char policy[] = "vfs.smbxfs.allowed_dialects";
-	if (sysctlbyname(policy, allowed, &size, NULL, 0) == -1) {
-		/* ENOENT here concerns the kernel interface, not the mountpoint. */
-		if (errno == ENOENT)
-			errx(1, "kernel module smbxfs.ko not loaded or incompatible "
-			    "(missing sysctl %s)\n"
-			    "Check with 'kldstat -n smbxfs.ko'. "
-			    "If absent, load the matching module with 'kldload smbxfs'.",
-			    policy);
-		err(1, "sysctl %s", policy);
-	}
-	if (x_parse(allowed, &mask))
-		errx(1, "invalid kernel policy");
-	unsigned offer = mask;
-
-	if (strcmp(version, "auto") != 0) {
-		if (x_parse(version, &bit) || (bit & (bit - 1)) ||
-		    !(bit & mask))
-			errx(1, "unsupported or forbidden dialect");
-		offer = bit;
-	}
-	int capped = limits.read || limits.write || limits.transact;
-	if (capped)
+	unsigned offer = allowed_dialects(version);
+	int has_limits = limits.read || limits.write || limits.transact;
+	if (has_limits)
 		offer &= 0x3e;
 	if (local.prefer_persistent) {
 		offer &= 0x38;
@@ -335,52 +378,50 @@ main(int argc, char **argv)
 		errx(1, "-M is read only");
 	if (!*argv[0] || !*argv[1] || strpbrk(argv[0], "/\\") ||
 	    strpbrk(argv[1], "/\\") ||
-	    snprintf(b.unc, sizeof(b.unc), "\\\\%s\\%s", argv[0], argv[1]) >= (int)sizeof(b.unc) ||
-	    strlcpy(b.identity, argv[2], sizeof(b.identity)) >= sizeof(b.identity))
+	    snprintf(config.unc, sizeof(config.unc), "\\\\%s\\%s", argv[0],
+		argv[1]) >= (int)sizeof(config.unc) ||
+	    strlcpy(config.identity, argv[2], sizeof(config.identity)) >=
+		sizeof(config.identity))
 		errx(1, "invalid server, share or identity");
-	struct addrinfo hints = { .ai_socktype = SOCK_STREAM, .ai_protocol = IPPROTO_TCP };
-	struct addrinfo *all;
-	int error = getaddrinfo(argv[0], port, &hints, &all);
+	struct addrinfo hints = { .ai_socktype = SOCK_STREAM,
+		.ai_protocol = IPPROTO_TCP };
+	struct addrinfo *addresses;
+	int error = getaddrinfo(argv[0], port, &hints, &addresses);
 	if (error)
 		errx(1, "%s", gai_strerror(error));
-	int found = input ? 0 : rc_password(argv[0], argv[2], password, sizeof(password));
-	if (found < 0)
-		err(1, "~/.nsmbrc (expected private regular file, mode 0600 or 0400)");
-	if (!found && !readpassphrase(input ? "" : "SMB password: ", password,
-	    sizeof(password), input ? RPP_STDIN : RPP_REQUIRE_TTY))
-		err(1, "password");
-	error = xs_prepare_key(&b, password);
-	explicit_bzero(password, sizeof(password));
-	if (error)
-		errx(1, "invalid credentials or key derivation failed");
-	if (b.connections > 1 && (leases ||
-	    (mode & ~(XS_RECOVER | XS_DURABLE))))
+	prepare_credentials(&config, argv[0], password_stdin);
+	if (config.connections > 1 &&
+	    (leases || (mode & ~(XS_RECOVER | XS_DURABLE))))
 		errx(1, "pool conflicts with lease, keep, mmap or delay");
-	if (b.connections > 1 || b.protection)
-		offer &= b.protection == XS_SEAL ? 0x38 : 0x3e;
+	if (config.connections > 1 || config.protection)
+		offer &= config.protection == XS_SEAL ? 0x38 : 0x3e;
 	if (!offer)
 		errx(1, "no compatible dialect for pool or protection");
-	b.local = local;
-	b.mode = mode;
-	b.offer = offer;
-	b.leases = leases || ((mode & XS_KEEP) && !(mode & XS_RECOVER));
+	config.local = local;
+	config.mode = mode;
+	config.offer = offer;
+	config.leases = leases || ((mode & XS_KEEP) && !(mode & XS_RECOVER));
 	int flags = MNT_NOSUID | MNT_NOEXEC |
 	    (readonly || (mode & XS_MAP) ? MNT_RDONLY : 0);
 	/* Pass a pointer only. The public mount option list must never store
 	 * the key itself. The kernel owns every socket from the first SYN. */
 	struct iovec options[] = { { "fstype", 7 }, { "smbxfs", 7 },
-	    { "fspath", 7 }, { path, strlen(path) + 1 },
-	    { capped ? "bootstrap118" : "bootstrap117", sizeof("bootstrap117") },
-	    { &bootstrap, sizeof(bootstrap) },
-	    { "limits118", sizeof("limits118") }, { &limits, sizeof(limits) } };
+		{ "fspath", 7 }, { path, strlen(path) + 1 },
+		{ has_limits ? "bootstrap118" : "bootstrap117",
+		    sizeof("bootstrap117") },
+		{ &bootstrap, sizeof(bootstrap) },
+		{ "limits118", sizeof("limits118") },
+		{ &limits, sizeof(limits) } };
 	error = EAFNOSUPPORT;
-	for (struct addrinfo *ai = all; ai; ai = ai->ai_next) {
-		if (ai->ai_addrlen > sizeof(b.peer) ||
-		    (ai->ai_family != AF_INET && ai->ai_family != AF_INET6))
+	for (struct addrinfo *address = addresses; address;
+	    address = address->ai_next) {
+		if (address->ai_addrlen > sizeof(config.peer) ||
+		    (address->ai_family != AF_INET &&
+			address->ai_family != AF_INET6))
 			continue;
-		memset(b.peer, 0, sizeof(b.peer));
-		memcpy(b.peer, ai->ai_addr, ai->ai_addrlen);
-		if (!nmount(options, capped ? 8 : 6, flags)) {
+		memset(config.peer, 0, sizeof(config.peer));
+		memcpy(config.peer, address->ai_addr, address->ai_addrlen);
+		if (!nmount(options, has_limits ? 8 : 6, flags)) {
 			error = 0;
 			break;
 		}
@@ -389,8 +430,8 @@ main(int argc, char **argv)
 		    error != ENETUNREACH && error != ETIMEDOUT)
 			break;
 	}
-	explicit_bzero(&b, sizeof(b));
-	freeaddrinfo(all);
+	explicit_bzero(&config, sizeof(config));
+	freeaddrinfo(addresses);
 	if (error) {
 		errno = error;
 		err(1, "nmount");

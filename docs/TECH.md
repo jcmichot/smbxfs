@@ -96,6 +96,17 @@ accounts for credit grants. An interim `STATUS_PENDING` response keeps
 the request live until its final completion. Replies to independent
 requests can arrive out of order.
 
+A synchronous RPC under the mount lock has a separate 4 KiB reply area
+per connection. This keeps a fast reply from overwriting a request still
+in use by the sending thread. Larger replies may transfer ownership of the
+authenticated receive buffer to the caller. The caller releases that buffer
+after copying the result, including on an error path.
+
+For a WRITE, the client copies the UIO cursor before preparing the payload.
+One vector fits on the stack. A scatter/gather write needs a private copy
+of the vector array because advancing the cursor changes its entries.
+The caller's cursor advances only over the confirmed contiguous prefix.
+
 A compound request groups related SMB commands into a single exchange.
 Each part has its own status and credit accounting. The client can select
 a simpler path before submission. After a disconnect, it cannot assume
@@ -123,6 +134,17 @@ client continues with ordinary reads.
    The extra slot keeps the reply valid during the copy.
 5. Discard speculative ranges on a seek or lease break. A session failure
    completes outstanding requests before the session is replaced.
+
+A second local mount can complete a write before the receiver on the
+first mount processes a lease break. A read-ahead window therefore also
+records a local generation for its relative path. The module updates that
+generation on writes, delayed flushes and size changes. The reader checks
+it again after waiting for a reply and before returning cached bytes.
+A change discards the window without adding a network round trip to every
+read. The 4,096 generation counters are shared across mounts. A hash
+collision or an identical path on another share can discard a valid window.
+Writes from other machines and alternate spellings of a path continue to
+depend on the server's lease notifications.
 
 **Session selection and window sizing are independent.** The scheduler
 chooses where to send a request. Size and depth stay fixed for the life
@@ -354,9 +376,11 @@ Paths in this table are relative to the repository root.
 | VFS operations and mount lifetime | `kmod/vfs.c`, `kmod/connect.inc`, `kmod/login.c` |
 | Shared policy and wire encoding | `kmod/policy.c`, `kmod/wire.c`, `kmod/x.h` |
 | Transport, request slots and credits | `kmod/transport.inc`, `kmod/mux.inc`, `kmod/credits.h` |
+| Vnode I/O dispatch and write cursors | `kmod/file_io.inc`, `kmod/write_cursor.inc` |
 | Read distribution and buffering | `kmod/pool.inc`, `kmod/stripe.inc`, `kmod/ahead.inc`, `kmod/stream.inc`, `kmod/window.inc`, `kmod/mbuf.inc`, `kmod/lane_stats.inc` |
 | Metadata and compound operations | `kmod/private.inc`, `kmod/compound.h`, `kmod/compound.inc`, `kmod/directory.inc`, `kmod/mutate.inc` |
 | Handles, leases, mapping and locks | `kmod/live.inc`, `kmod/retained.inc`, `kmod/cache.inc`, `kmod/pager.inc`, `kmod/locks.inc` |
+| Share enumeration and formatting | `tools/smbxutil.c`, `tools/shares.inc`, `tools/rap.inc`, `tools/table.inc`, `kmod/discovery.inc` |
 | Trace collection | `kmod/debug.inc`, `tools/smbxfs-trace` |
 
 ### Concurrency and ownership rules

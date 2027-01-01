@@ -3,7 +3,7 @@
 Start with `make check` in the source root on FreeBSD. It needs a C compiler
 and runs offline as an ordinary user. The next level exercises one
 `smbxfs.ko` across six dialects in a disposable guest. The throughput
-comparison is optional and requires a separate build of BUILD32.
+comparison is optional and compares two independently built source trees.
 
 The source distribution contains test sources, guest startup templates and
 log readers. Build the binaries and collect fresh logs for the scenarios you
@@ -20,6 +20,18 @@ make check
 | `portable` | All 63 nonempty dialect sets round-trip. Active mounts constrain policy changes. Selected wire fields and sizes match the expected encoding. |
 | `credit` | Reservations respect the credit window, pending replies and final completions match, and each completed request returns its grant once. |
 | `compound` | The parser handles unaligned input, rejects invalid command boundaries and reserves a sequence of message IDs atomically. |
+| `ntlm_time`, `diagnostic` | Validate timestamps, stage transitions and status reporting. |
+| `nsmbrc`, `login_case` | Exercise credential matching, duplicate sections and case fallback. |
+| `shares`, `table` | Exercise SRVSVC, RAP, malformed records and display widths. |
+
+To compare two source trees on Linux, run the following from the candidate
+tree with a C compiler and Python 3. Use trusted trees because the test loads
+the resulting libraries. The generator uses a fixed random seed and checks
+path encodings against Python's UTF-16LE encoder as well as the reference.
+
+```sh
+python3 tests/differential.py /path/to/reference .
+```
 
 These user-space checks cover shared code. Loading the module and exercising
 the VFS require a FreeBSD guest. Use a clean tree and matching kernel sources
@@ -30,7 +42,7 @@ make SRCTOP=/usr/src
 make tests
 ```
 
-The first command builds `kmod/smbxfs.ko` and `tools/mount_smbxfs`.
+The first command builds `kmod/smbxfs.ko`, `tools/mount_smbxfs` and `tools/smbxutil`.
 `make tests` runs the local checks and compiles the integration programs
 under `tests/`. It leaves all mount and file operations to the operator.
 Keep each module with the helper from the same source revision and target.
@@ -111,6 +123,30 @@ same connection. The lock test covers the first 16 bytes while transferring
 size, including a truncation and subsequent growth. The credit budget and
 the number of outstanding requests are separate limits.
 
+### Directory pages and read-ahead invalidation
+
+Use new paths on a scratch share. Mount it read-write at `/mnt` and
+read-only at `/mnt2` with two or four connections. For read-ahead coverage
+use a server that grants read leases and check that `ahead_grants` increases.
+
+```sh
+tests/directory_io /mnt/pages
+sysctl vfs.smbxfs.ahead_grants
+tests/ahead /mnt2/window /mnt/window
+sysctl vfs.smbxfs.ahead_grants vfs.smbxfs.ahead_drops
+sysctl vfs.smbxfs.ahead_active vfs.smbxfs.ahead_reserved_kib
+```
+
+The first probe creates 160 long UTF-8 names and checks for missing or
+duplicate entries. It also checks a multi-vector write across two 64 KiB
+boundaries. The second probe reads sequentially, seeks and closes early.
+A writer on the second session then changes a prefetched range and
+truncates the file. The reader must observe both changes. On an otherwise
+idle guest both the active-window count and reserved KiB should return to
+zero after the descriptors close.
+
+### Interrupted transfers
+
 Start the relay on the host immediately before booting the fault guest.
 Substitute the release under test. The relay exits after two connections.
 
@@ -145,7 +181,7 @@ bash tests/cross.sh 15.2 armv7 /srv/freebsd/15.2/src/sys \
 ```
 
 The script generates the vnode headers in a temporary directory, builds
-one module and separately links the user-space helper. It accepts
+one module and separately links both user-space tools. It accepts
 `aarch64`, `armv7`, `riscv64`, `powerpc64` and `powerpc64le` for all three
 releases. It also accepts `i386`, `powerpc` and `powerpcspe` for 14.5.
 Build amd64 natively and copy its two outputs to `bin/V-amd64/`.
@@ -165,8 +201,8 @@ match. More detailed guest checks are available below.
 ## Optional throughput comparison
 
 Restrict performance runs to **FreeBSD 14.5 and 15.2 GENERIC amd64**.
-The comparison scripts require separate builds of BUILD32 and BUILD33 for each
-kernel. Place `smbxfs.ko` and `mount_smbxfs` from each build in `/w32` and
+The comparison scripts label the reference BUILD32 and the candidate BUILD33.
+These are fixed input labels for the scripts. Build both for each kernel. Place `smbxfs.ko` and `mount_smbxfs` from each build in `/w32` and
 `/w33` respectively. Without BUILD32, the individual `rate`, `many` and
 `cycle` programs can still run on a mounted share.
 
@@ -266,15 +302,14 @@ kernel counters and unloads. The optional experiments are independent.
 python3 -B tests/check_logs.py
 ```
 
-## BUILD37 checks
+## Durable and persistent handle checks
 
 Run `sh tests/persistent.sh` from the source root to compile the kernel
 lock routine against a simulated CREATE responder. This test needs a C
 compiler and arc4random_buf. It makes no network connections. It is
 separate from make check.
 
-Build the guest probes with `make tests`. The BUILD37 validation archive
-includes finalrc and the controller scripts. Use only a disposable VM
+Build the guest probes with `make tests`. Use only a disposable VM
 and a fresh Samba share. The recovery probe takes a fresh file path, a
 trigger port and the expected mode (cut, restart or legacy). Legacy
 indicates a TCP cut on SMB1, where a stale lock is expected.
@@ -282,11 +317,16 @@ The projection probe drops privileges and tests reading, creating,
 renaming, truncating and removing entries. Run the owner case first.
 
 
-## BUILD39.1 concurrency and fault tests
+## Concurrent writes during reconnection
 
-Use the guest rc and relay from the BUILD39.1 validation bundle. The
-tests/muxfault program expects a fresh pathname prefix and the relay
-control port. Four workers open distinct files on one mount, signal
+Start `python3 tests/mux_relay.py 1445` on the QEMU host with the private
+Samba fixture listening on loopback port 1445. The relay uses 1446 for SMB
+traffic and 1447 for the test signal. In the disposable guest, mount the
+test share through `10.0.2.2` port 1446 with a single connection and
+recovery enabled. Run `tests/muxfault /mnt/drop 1447` with a fresh prefix.
+Stop the relay after unmounting.
+
+Four workers open distinct files on one mount, signal
 readiness, then issue simultaneous writes. The relay triggers during
 payload transfer. Each worker checks that the session counter increased
 exactly once and that the old descriptor returns ESTALE on read and write.
@@ -376,6 +416,26 @@ lockf -k -t 0 /mnt2/test.lock /bin/echo acquired
 The second command should fail with exit status 75 during the hold and
 succeed afterwards. Keep the lock file in place for both attempts.
 
+## Offline CPU benchmarks
+
+Build the same probe against each tree. Keep the locale, compiler and output
+destination identical. Compare the output before timing it. Each group
+contains 1,000 rows, including wide and combining characters. The probe
+prints CPU milliseconds on standard error. Network requests are excluded.
+
+```sh
+make tests/format_bench tests/encode_bench
+tests/format_bench 5 > /tmp/shares.out
+tests/format_bench 100 > /dev/null
+tests/encode_bench
+```
+
+The second probe times two million UTF-8 to UTF-16LE conversions over four
+fixed paths. It prints CPU milliseconds followed by the total encoded byte
+count. For comparisons with an earlier tree, compile these same test files
+with that tree's include directories and `wire.c`. Run each build several
+times, alternate the order and compare medians.
+
 ## Share discovery
 
 Run `make check` for the offline credential and NDR fixtures. In an isolated
@@ -420,7 +480,7 @@ smbxutil view -v 1.0 -R -A -m
 smbxutil view -v 1.0 -R -A -U lab
 ```
 
-Check for four info rows, four distinct read-only mount commands, no
+Check for four info rows, four distinct mount examples, no
 Prive command and two lab-only listings. Check the beta log for failed
 pipe opens followed by successful LANMAN transactions. On alpha, only
 the ordinary listing should include the long name. On a disposable

@@ -10,7 +10,10 @@ struct live_file {
 	unsigned ahead_busy;
 	bool ahead_disabled;
 	struct xhandle file, part[XS_CONNECTIONS];
-	unsigned state, extra;
+	/* STRIPE_READY publishes the verified index and all secondary handles.
+	 */
+	uint64_t server_index;
+	unsigned stripe_state, extra_handles;
 	unsigned rights;
 	volatile u_int refs; /* vnode owner plus in-flight VOPs */
 };
@@ -33,27 +36,27 @@ XS_STAT(live_fallbacks, "Overlapping opens using per-operation FileIds");
  * network operation can sleep.
  */
 static int
-live_drop(struct xmount *m, struct live_file *lf)
+live_drop(struct xmount *mount, struct live_file *live)
 {
-	if (!lf || !refcount_release(&lf->refs))
+	if (!live || !refcount_release(&live->refs))
 		return 0;
-	ahead_close(m, lf);
-	stripe_close(m, lf);
-	int e = private_rpc(lf->lane, &lf->file, NULL, 0, 0);
-	free(lf, M_SMBX);
-	return e;
+	ahead_close(mount, live);
+	stripe_close(mount, live);
+	int error = private_rpc(live->lane, &live->file, NULL, 0, 0);
+	free(live, M_SMBX);
+	return error;
 }
 
 /* The final component of open(2) is returned locked. Pass its server
  * handle directly to the immediate open, not to an arbitrary later one.
  * An aborted open drops the handle when the vnode becomes inactive. */
 static void
-live_cancel(struct xmount *m, struct xnode *node)
+live_cancel(struct xmount *mount, struct xnode *node)
 {
 	if (node->staged) {
-		struct live_file *lf = node->staged;
+		struct live_file *live = node->staged;
 		node->staged = NULL;
-		(void)live_drop(m, lf);
+		(void)live_drop(mount, live);
 	}
 }
 
@@ -77,20 +80,20 @@ x_inactive(struct vop_inactive_args *ap)
  * unlocked.
  */
 static int
-live_begin(struct xmount *m, struct xnode *node, unsigned mode)
+live_begin(struct xmount *mount, struct xnode *node, unsigned mode)
 {
-	unsigned rw = mode & (FREAD | FWRITE);
-	if (!rw)
+	unsigned rights = mode & (FREAD | FWRITE);
+	if (!rights)
 		return 0;
 
-	sx_xlock(&m->lock);
+	sx_xlock(&mount->lock);
 	struct live_file *prepared = node->staged;
 	node->staged = NULL;
 	if (prepared && !node->opens && node->opener == curthread &&
-	    prepared->rights == rw) {
+	    prepared->rights == rights) {
 		node->opens = 1;
 		node->live = prepared;
-		sx_xunlock(&m->lock);
+		sx_xunlock(&mount->lock);
 		atomic_add_int(&live_opens, 1);
 		atomic_add_int(&handover, 1);
 		return 0;
@@ -100,58 +103,60 @@ live_begin(struct xmount *m, struct xnode *node, unsigned mode)
 	 * references and new I/O now takes the per-operation path.
 	 */
 	if (node->opens) {
-		struct live_file *prev = node->live;
+		struct live_file *previous = node->live;
 		node->live = NULL;
 		node->opens++;
-		sx_xunlock(&m->lock);
+		sx_xunlock(&mount->lock);
 		atomic_add_int(&live_fallbacks, 1);
-		(void)live_drop(m, prepared);
-		(void)live_drop(m, prev);
+		(void)live_drop(mount, prepared);
+		(void)live_drop(mount, previous);
 		return 0;
 	}
-	sx_xunlock(&m->lock);
+	sx_xunlock(&mount->lock);
 
-	(void)live_drop(m, prepared);
-	struct live_file *lf = malloc(sizeof(*lf), M_SMBX, M_WAITOK | M_ZERO);
-	lf->lane = data_peer(m);
-	lf->rights = rw;
-	refcount_init(&lf->refs, 1);
+	(void)live_drop(mount, prepared);
+	struct live_file *live =
+	    malloc(sizeof(*live), M_SMBX, M_WAITOK | M_ZERO);
+	live->lane = data_peer(mount);
+	live->rights = rights;
+	refcount_init(&live->refs, 1);
 	unsigned access =
-	    0x80 | ((rw & FREAD) ? 1 : 0) | ((rw & FWRITE) ? 2 : 0);
-	int e = private_rpc(lf->lane, &lf->file, node->path, access, 1);
-	if (e) {
-		free(lf, M_SMBX);
-		return e;
+	    0x80 | ((rights & FREAD) ? 1 : 0) | ((rights & FWRITE) ? 2 : 0);
+	int error = private_rpc(live->lane, &live->file, node->path, access, 1);
+	if (error) {
+		free(live, M_SMBX);
+		return error;
 	}
-	sx_xlock(&m->lock);
-	struct live_file *prev = node->live;
+	sx_xlock(&mount->lock);
+	struct live_file *previous = node->live;
 	if (++node->opens == 1) {
-		node->live = lf;
-		lf = NULL;
+		node->live = live;
+		live = NULL;
 		atomic_add_int(&live_opens, 1);
 	} else {
 		/* Another VOP_OPEN finished while the server was responding. */
 		node->live = NULL;
 		atomic_add_int(&live_fallbacks, 1);
 	}
-	sx_xunlock(&m->lock);
-	(void)live_drop(m, prev);
-	(void)live_drop(m, lf);
+	sx_xunlock(&mount->lock);
+	(void)live_drop(mount, previous);
+	(void)live_drop(mount, live);
 	return 0;
 }
 
 /*
- * Detach the vnode reference under m->lock. After overlapping opens, no handle
- * is installed until the open count returns to zero and a new open succeeds.
+ * Detach the vnode reference under mount->lock. After overlapping opens, no
+ * handle is installed until the open count returns to zero and a new open
+ * succeeds.
  */
 static int
-live_end(struct xmount *m, struct xnode *node)
+live_end(struct xmount *mount, struct xnode *node)
 {
-	sx_xlock(&m->lock);
-	struct live_file *lf = node->live;
+	sx_xlock(&mount->lock);
+	struct live_file *live = node->live;
 	node->live = NULL;
 	if (node->opens)
 		node->opens--;
-	sx_xunlock(&m->lock);
-	return live_drop(m, lf);
+	sx_xunlock(&mount->lock);
+	return live_drop(mount, live);
 }

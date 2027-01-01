@@ -25,14 +25,14 @@ SYSCTL_UINT(_vfs_smbxfs, OID_AUTO, persistent_skips, CTLFLAG_RD,
 /* Parse each context within its own bounds. A CREATE success by itself
  * conveys neither durability nor persistence. */
 static bool
-durable_reply(const uint8_t *b, unsigned len, bool v2, bool *persistent)
+durable_reply(const uint8_t *body, unsigned len, bool v2, bool *persistent)
 {
 	if (len < 88)
 		return false;
-	unsigned pos = le32dec(b + 80), left = le32dec(b + 84);
+	unsigned pos = le32dec(body + 80), left = le32dec(body + 84);
 	if (pos < 152 || (pos & 7) || pos - 64 > len || left > len - (pos - 64))
 		return false;
-	const uint8_t *ctx = b + (pos - 64);
+	const uint8_t *ctx = body + (pos - 64);
 	while (left >= 16) {
 		unsigned next = le32dec(ctx), name = le16dec(ctx + 4);
 		unsigned limit = next ? next : left;
@@ -58,31 +58,33 @@ durable_reply(const uint8_t *b, unsigned len, bool v2, bool *persistent)
 /* The lock owns its CreateGuid for the entire lifetime of the open.
  * Keep using the original grant on reconnect, even without a new DH2Q. */
 static int
-lock_open(struct xmount *m, struct xlock *l, bool reconnect)
+open_lock_handle(struct xmount *mount, struct xlock *owner_lock, bool reconnect)
 {
-	struct xhandle f;
-	if (!m->dialect || !(m->session.mode & XS_DURABLE))
-		return remote_open(
-		    m, l->path, &l->file, l->writable ? 0x83 : 1, 1);
-	bool v2 = m->dialect >= 3;
-	bool prefer = v2 && m->local.prefer_persistent;
-	bool persistent = reconnect ? l->persistent : prefer && m->ca;
-	if (persistent && !m->ca)
+	struct xhandle handle;
+	if (!mount->dialect || !(mount->session.mode & XS_DURABLE))
+		return remote_open(mount, owner_lock->path, &owner_lock->file,
+		    owner_lock->writable ? 0x83 : 1, 1);
+	bool v2 = mount->dialect >= 3;
+	bool prefer = v2 && mount->local.prefer_persistent;
+	bool persistent =
+	    reconnect ? owner_lock->persistent : prefer && mount->ca;
+	if (persistent && !mount->ca)
 		return ESTALE;
-	if (!reconnect && prefer && !m->ca)
+	if (!reconnect && prefer && !mount->ca)
 		atomic_add_int(&persistent_skips, 1);
-	uint8_t *b = m->body;
-	int n = x_open(b, 0, l->path, l->writable ? 0x83 : 1, 1);
-	if (n < 0)
-		return -n;
-	unsigned pos = roundup2(n, 8), len;
+	uint8_t *body = mount->body;
+	int request_bytes = x_open(
+	    body, 0, owner_lock->path, owner_lock->writable ? 0x83 : 1, 1);
+	if (request_bytes < 0)
+		return -request_bytes;
+	unsigned pos = roundup2(request_bytes, 8), len;
 	unsigned bytes = v2 ? (reconnect ? 36 : 32) : 16;
 	unsigned total = roundup2(24 + bytes, 8);
-	memset(b + n, 0, pos + total - n);
-	b[3] = 9; /* batch oplock */
-	le32enc(b + 48, pos + 64);
-	le32enc(b + 52, total);
-	uint8_t *ctx = b + pos, *data = ctx + 24;
+	memset(body + request_bytes, 0, pos + total - request_bytes);
+	body[3] = 9; /* batch oplock */
+	le32enc(body + 48, pos + 64);
+	le32enc(body + 52, total);
+	uint8_t *ctx = body + pos, *data = ctx + 24;
 	le16enc(ctx + 4, 16);
 	le16enc(ctx + 6, 4);
 	le16enc(ctx + 10, 24);
@@ -91,32 +93,33 @@ lock_open(struct xmount *m, struct xlock *l, bool reconnect)
 	    v2 ? (reconnect ? "DH2C" : "DH2Q") : (reconnect ? "DHnC" : "DHnQ"),
 	    4);
 	if (reconnect)
-		memcpy(data, l->file.id, 16);
+		memcpy(data, owner_lock->file.id, 16);
 	if (v2) {
 		if (!reconnect)
-			arc4random_buf(l->guid, sizeof(l->guid));
+			arc4random_buf(
+			    owner_lock->guid, sizeof(owner_lock->guid));
 		/* Timeout zero selects the server default. */
-		memcpy(data + 16, l->guid, 16);
+		memcpy(data + 16, owner_lock->guid, 16);
 		le32enc(data + (reconnect ? 32 : 4), persistent ? 2 : 0);
 	}
-	int e = rpc(m, 5, pos + total, &len);
-	if (!e)
-		e = x_opened(b, len, 0, &f);
-	if (e)
-		return e;
-	l->file = f;
+	int error = rpc(mount, 5, pos + total, &len);
+	if (!error)
+		error = x_opened(body, len, 0, &handle);
+	if (error)
+		return error;
+	owner_lock->file = handle;
 	if (reconnect) {
-		l->generation = m->generation;
+		owner_lock->generation = mount->generation;
 		atomic_add_int(&durable_resumes, 1);
 		if (persistent)
 			atomic_add_int(&persistent_resumes, 1);
-	} else if (durable_reply(b, len, v2, &l->persistent)) {
-		l->durable = true;
-		l->persistent &= persistent;
+	} else if (durable_reply(body, len, v2, &owner_lock->persistent)) {
+		owner_lock->durable = true;
+		owner_lock->persistent &= persistent;
 		atomic_add_int(&durable_grants, 1);
 		if (v2)
 			atomic_add_int(&v2_grants, 1);
-		if (l->persistent)
+		if (owner_lock->persistent)
 			atomic_add_int(&persistent_grants, 1);
 	}
 	return 0;
@@ -128,36 +131,36 @@ lock_open(struct xmount *m, struct xlock *l, bool reconnect)
  * high and low words.
  */
 static int
-range_op(
-    struct xmount *m, struct xlock *l, const struct xregion *r, bool unlock)
+send_range_lock(struct xmount *mount, struct xlock *owner_lock,
+    const struct xregion *region, bool unlock)
 {
-	uint8_t *b = m->body;
+	uint8_t *body = mount->body;
 	unsigned len;
-	memset(b, 0, 48);
-	if (m->dialect) {
-		le16enc(b, 48);
-		le16enc(b + 2, 1);
-		memcpy(b + 8, l->file.id, 16);
-		le64enc(b + 24, r->start);
-		le64enc(b + 32, (r->end - r->start));
-		le32enc(b + 40, unlock ? 4 : (r->exclusive ? 18 : 17));
-		return rpc(m, 10, 48, &len);
+	memset(body, 0, 48);
+	if (mount->dialect) {
+		le16enc(body, 48);
+		le16enc(body + 2, 1);
+		memcpy(body + 8, owner_lock->file.id, 16);
+		le64enc(body + 24, region->start);
+		le64enc(body + 32, (region->end - region->start));
+		le32enc(body + 40, unlock ? 4 : (region->exclusive ? 18 : 17));
+		return rpc(mount, 10, 48, &len);
 	}
-	b[0] = 8;
-	b[1] = 0xff;
-	memcpy(b + 5, l->file.id, 2);
-	b[7] = 0x10 | (r->exclusive ? 0 : 1);
-	le16enc(b + (unlock ? 13 : 15), 1);
-	le16enc(b + 17, 20);
-	le16enc(b + 19, 1);
-	le32enc(b + 23, r->start >> 32);
-	le32enc(b + 27, r->start);
-	le32enc(b + 31, (r->end - r->start) >> 32);
-	le32enc(b + 35, (r->end - r->start));
-	return rpc(m, 0x24, 39, &len);
+	body[0] = 8;
+	body[1] = 0xff;
+	memcpy(body + 5, owner_lock->file.id, 2);
+	body[7] = 0x10 | (region->exclusive ? 0 : 1);
+	le16enc(body + (unlock ? 13 : 15), 1);
+	le16enc(body + 17, 20);
+	le16enc(body + 19, 1);
+	le32enc(body + 23, region->start >> 32);
+	le32enc(body + 27, region->start);
+	le32enc(body + 31, (region->end - region->start) >> 32);
+	le32enc(body + 35, (region->end - region->start));
+	return rpc(mount, 0x24, 39, &len);
 }
 
-/* m->lock protects owner lists. Only the admission budget spans mounts. */
+/* mount->lock protects owner lists. Only the admission budget spans mounts. */
 static unsigned max_locks = 4096, locks_reserved;
 static unsigned locks_active, locks_peak, locks_waiting, locks_conflicts;
 static unsigned locks_recovered, locks_lost;
@@ -171,34 +174,34 @@ XS_STAT(locks_recovered, "Ranges resumed on durable handles");
 XS_STAT(locks_lost, "Ranges whose remote protection was lost");
 
 static unsigned
-region_count(const struct xregion *r)
+region_count(const struct xregion *region)
 {
-	unsigned n = 0;
-	for (; r; r = r->next)
-		n++;
-	return n;
+	unsigned count = 0;
+	for (; region; region = region->next)
+		count++;
+	return count;
 }
 
 static void
-free_regions(struct xregion *r)
+free_regions(struct xregion *region)
 {
-	while (r) {
-		struct xregion *next = r->next;
-		free(r, M_SMBX);
-		r = next;
+	while (region) {
+		struct xregion *next = region->next;
+		free(region, M_SMBX);
+		region = next;
 	}
 }
 
 static bool
-reserve_ranges(unsigned n)
+reserve_ranges(unsigned count)
 {
 	unsigned used, limit;
 	do {
 		used = atomic_load_acq_int(&locks_reserved);
 		limit = atomic_load_acq_int(&max_locks);
-		if (used >= limit || n > limit - used)
+		if (used >= limit || count > limit - used)
 			return false;
-	} while (!atomic_cmpset_int(&locks_reserved, used, used + n));
+	} while (!atomic_cmpset_int(&locks_reserved, used, used + count));
 	return true;
 }
 
@@ -218,62 +221,64 @@ commit_ranges(int delta)
 }
 
 static void
-mark_lost(struct xlock *l)
+mark_lost(struct xlock *owner_lock)
 {
-	if (!l->lost)
-		atomic_add_int(&locks_lost, region_count(l->ranges));
-	l->lost = true;
-	l->durable = false;
+	if (!owner_lock->lost)
+		atomic_add_int(&locks_lost, region_count(owner_lock->ranges));
+	owner_lock->lost = true;
+	owner_lock->durable = false;
 }
 
 static void
-resume_locks(struct xmount *m)
+resume_locks(struct xmount *mount)
 {
-	for (struct xlock *l = m->locks; l; l = l->next) {
-		if (l->lost)
+	for (struct xlock *owner_lock = mount->locks; owner_lock;
+	    owner_lock = owner_lock->next) {
+		if (owner_lock->lost)
 			continue;
-		if (!l->durable) {
-			mark_lost(l);
+		if (!owner_lock->durable) {
+			mark_lost(owner_lock);
 			continue;
 		}
-		int e = lock_open(m, l, true);
-		if (e) {
-			mark_lost(l);
+		int error = open_lock_handle(mount, owner_lock, true);
+		if (error) {
+			mark_lost(owner_lock);
 			atomic_add_int(&durable_failures, 1);
-			mount_event(m, "durable-lost", e);
+			mount_event(mount, "durable-lost", error);
 		} else {
 			atomic_add_int(
-			    &locks_recovered, region_count(l->ranges));
-			mount_event(m, "durable-resumed", 0);
+			    &locks_recovered, region_count(owner_lock->ranges));
+			mount_event(mount, "durable-resumed", 0);
 		}
-		wakeup(l->vp);
+		wakeup(owner_lock->vp);
 	}
 }
 
 /* Never carry a raw VFS owner pointer beyond final close or reclaim. */
 static int
-remove_owner(struct xmount *m, struct xlock **link, bool close_file)
+remove_owner(struct xmount *mount, struct xlock **link, bool close_file)
 {
-	struct xlock *l = *link;
-	int e = 0;
+	struct xlock *owner_lock = *link;
+	int error = 0;
 
-	*link = l->next;
-	if (close_file && !l->lost && l->generation == m->generation)
-		e = remote_close(m, &l->file);
-	commit_ranges(-(int)region_count(l->ranges));
-	free_regions(l->ranges);
-	wakeup(l->vp);
-	free(l, M_SMBX);
-	return e;
+	*link = owner_lock->next;
+	if (close_file && !owner_lock->lost &&
+	    owner_lock->generation == mount->generation)
+		error = remote_close(mount, &owner_lock->file);
+	commit_ranges(-(int)region_count(owner_lock->ranges));
+	free_regions(owner_lock->ranges);
+	wakeup(owner_lock->vp);
+	free(owner_lock, M_SMBX);
+	return error;
 }
 
 static void
-discard_locks(struct xmount *m, struct vnode *vp)
+discard_locks(struct xmount *mount, struct vnode *vp)
 {
-	struct xlock **link = &m->locks;
+	struct xlock **link = &mount->locks;
 	while (*link) {
 		if (!vp || (*link)->vp == vp)
-			(void)remove_owner(m, link, vp != NULL);
+			(void)remove_owner(mount, link, vp != NULL);
 		else
 			link = &(*link)->next;
 	}
@@ -282,25 +287,26 @@ discard_locks(struct xmount *m, struct vnode *vp)
 /* VOP_READ has no descriptor argument. Compare addresses only, never
  * dereference a borrowed file pointer. Duplicates share flock ownership. */
 static struct xlock *
-io_lock(struct xmount *m, struct vnode *vp, bool writing)
+io_lock(struct xmount *mount, struct vnode *vp, bool writing)
 {
-	for (struct xlock *l = m->locks; l; l = l->next) {
-		if (l->vp != vp)
+	for (struct xlock *owner_lock = mount->locks; owner_lock;
+	    owner_lock = owner_lock->next) {
+		if (owner_lock->vp != vp)
 			continue;
-		if (l->flock) {
+		if (owner_lock->flock) {
 			struct filedesc *fdp = curproc->p_fd;
 			int fd = 0;
 			if (!fdp)
 				continue;
 			while (fd < fdp->fd_nfiles &&
-			    fget_noref_unlocked(fdp, fd) != l->owner)
+			    fget_noref_unlocked(fdp, fd) != owner_lock->owner)
 				fd++;
 			if (fd >= fdp->fd_nfiles)
 				continue;
-		} else if (l->owner != curproc->p_leader)
+		} else if (owner_lock->owner != curproc->p_leader)
 			continue;
-		if (l->lost || !writing || l->writable)
-			return l;
+		if (owner_lock->lost || !writing || owner_lock->writable)
+			return owner_lock;
 	}
 	return NULL;
 }
@@ -308,48 +314,50 @@ io_lock(struct xmount *m, struct vnode *vp, bool writing)
 static struct xregion *
 new_region(uint64_t start, uint64_t end, bool exclusive, struct xregion *next)
 {
-	struct xregion *r = malloc(sizeof(*r), M_SMBX, M_WAITOK);
-	r->start = start;
-	r->end = end;
-	r->exclusive = exclusive;
-	r->next = next;
-	return r;
+	struct xregion *region = malloc(sizeof(*region), M_SMBX, M_WAITOK);
+	region->start = start;
+	region->end = end;
+	region->exclusive = exclusive;
+	region->next = next;
+	return region;
 }
 
 /* SMB unlock requires an exact match. Replace only intersecting records.
  * Keep the original chain intact until all remote operations succeed.
  * A split can require two retained fragments plus one new interval. */
 static int
-edit_regions(
-    struct xmount *m, struct xlock *l, struct xregion *want, bool unlock)
+edit_regions(struct xmount *mount, struct xlock *owner_lock,
+    struct xregion *requested, bool unlock)
 {
-	struct xregion **link = &l->ranges, *first, *last = NULL, *after;
-	struct xregion *replacement = NULL, *r, *stop;
-	int removed = 0, e = 0;
+	struct xregion **link = &owner_lock->ranges, *first, *last = NULL,
+		       *after;
+	struct xregion *replacement = NULL, *region, *stop;
+	int removed = 0, error = 0;
 	bool rollback_failed = false;
 
-	while (*link && (*link)->end <= want->start)
+	while (*link && (*link)->end <= requested->start)
 		link = &(*link)->next;
 	first = *link;
-	for (after = first; after && after->start < want->end;
+	for (after = first; after && after->start < requested->end;
 	    after = after->next) {
 		last = after;
 		removed++;
 	}
 	if (!last && unlock)
 		return 0;
-	if (!unlock && last == first && first && first->start <= want->start &&
-	    first->end >= want->end && first->exclusive == want->exclusive)
+	if (!unlock && last == first && first &&
+	    first->start <= requested->start && first->end >= requested->end &&
+	    first->exclusive == requested->exclusive)
 		return 0;
-	if (last && last->end > want->end)
-		replacement =
-		    new_region(want->end, last->end, last->exclusive, NULL);
+	if (last && last->end > requested->end)
+		replacement = new_region(
+		    requested->end, last->end, last->exclusive, NULL);
 	if (!unlock)
-		replacement = new_region(
-		    want->start, want->end, want->exclusive, replacement);
-	if (last && first->start < want->start)
-		replacement = new_region(
-		    first->start, want->start, first->exclusive, replacement);
+		replacement = new_region(requested->start, requested->end,
+		    requested->exclusive, replacement);
+	if (last && first->start < requested->start)
+		replacement = new_region(first->start, requested->start,
+		    first->exclusive, replacement);
 
 	int delta = (int)region_count(replacement) - removed;
 	if (delta > 0 && !reserve_ranges(delta)) {
@@ -357,16 +365,17 @@ edit_regions(
 		return ENOLCK;
 	}
 	for (stop = first; stop != after; stop = stop->next) {
-		e = range_op(m, l, stop, true);
-		if (e)
+		error = send_range_lock(mount, owner_lock, stop, true);
+		if (error)
 			goto restore;
 	}
-	for (r = replacement; r; r = r->next) {
-		e = range_op(m, l, r, false);
-		if (e) {
-			for (struct xregion *a = replacement; a != r;
-			    a = a->next)
-				if (range_op(m, l, a, true))
+	for (region = replacement; region; region = region->next) {
+		error = send_range_lock(mount, owner_lock, region, false);
+		if (error) {
+			for (struct xregion *applied = replacement;
+			    applied != region; applied = applied->next)
+				if (send_range_lock(
+					mount, owner_lock, applied, true))
 					rollback_failed = true;
 			goto restore;
 		}
@@ -380,103 +389,115 @@ edit_regions(
 		link = &(*link)->next;
 	*link = after;
 	commit_ranges(delta);
-	wakeup(l->vp);
+	wakeup(owner_lock->vp);
 	return 0;
 
 restore:
-	for (r = first; r != stop; r = r->next)
-		if (range_op(m, l, r, false))
+	for (region = first; region != stop; region = region->next)
+		if (send_range_lock(mount, owner_lock, region, false))
 			rollback_failed = true;
 	free_regions(replacement);
 	if (delta > 0)
 		atomic_subtract_int(&locks_reserved, delta);
 	if (rollback_failed) {
-		(void)remote_close(m, &l->file);
-		mark_lost(l);
+		(void)remote_close(mount, &owner_lock->file);
+		mark_lost(owner_lock);
 		return ESTALE;
 	}
-	return e;
+	return error;
 }
 
 /* SMB has no GETLK. Probe an otherwise unowned interval with a temporary
  * nonblocking lock and immediately close the dedicated server handle. */
 static int
-probe_region(
-    struct xmount *m, const char *path, struct xregion *want, struct flock *fl)
+probe_region(struct xmount *mount, const char *path, struct xregion *requested,
+    struct flock *request)
 {
 	struct xlock *probe = malloc(sizeof(*probe), M_SMBX, M_WAITOK | M_ZERO);
-	int e =
-	    remote_open(m, path, &probe->file, want->exclusive ? 0x83 : 1, 1);
-	if (!e) {
-		e = range_op(m, probe, want, false);
-		if (e == EAGAIN) {
-			fl->l_pid = -1;
-			fl->l_type = F_WRLCK;
-			fl->l_whence = SEEK_SET;
-			fl->l_start = want->start;
-			fl->l_len = want->end == INT64_MAX ?
+	int error = remote_open(
+	    mount, path, &probe->file, requested->exclusive ? 0x83 : 1, 1);
+	if (!error) {
+		error = send_range_lock(mount, probe, requested, false);
+		if (error == EAGAIN) {
+			request->l_pid = -1;
+			request->l_type = F_WRLCK;
+			request->l_whence = SEEK_SET;
+			request->l_start = requested->start;
+			request->l_len = requested->end == INT64_MAX ?
 			    0 :
-			    want->end - want->start;
-			e = 0;
-		} else if (!e) {
-			e = range_op(m, probe, want, true);
-			fl->l_type = F_UNLCK;
+			    requested->end - requested->start;
+			error = 0;
+		} else if (!error) {
+			error = send_range_lock(mount, probe, requested, true);
+			request->l_type = F_UNLCK;
 		}
-		int ce = remote_close(m, &probe->file);
-		if (!e)
-			e = ce;
+		int close_error = remote_close(mount, &probe->file);
+		if (!error)
+			error = close_error;
 	}
 	free(probe, M_SMBX);
-	return e;
+	return error;
 }
 
 static int
-lock_attempt(
-    struct xmount *m, struct vop_advlock_args *ap, struct xregion *want)
+lock_attempt(struct xmount *mount, struct vop_advlock_args *ap,
+    struct xregion *requested)
 {
 	struct vnode *vp = ap->a_vp;
 	struct xnode *node = vp->v_data;
-	struct flock *fl = ap->a_fl;
+	struct flock *request = ap->a_fl;
 	bool flock = (ap->a_flags & F_FLOCK) != 0;
 	bool query = ap->a_op == F_GETLK;
 	bool unlock = ap->a_op == F_UNLCK;
-	struct xlock **mine = NULL, *l;
+	struct xlock **owned_link = NULL, *owner_lock;
 	struct xregion *conflict = NULL;
 	pid_t pid = -1;
 
-	for (struct xlock **p = &m->locks; *p; p = &(*p)->next) {
-		l = *p;
-		if (l->vp != vp)
+	for (struct xlock **link = &mount->locks; *link;
+	    link = &(*link)->next) {
+		owner_lock = *link;
+		if (owner_lock->vp != vp)
 			continue;
-		bool self = l->owner == ap->a_id && l->flock == flock;
-		if (self)
-			mine = p;
-		if (unlock || l->lost)
+		bool same_owner =
+		    owner_lock->owner == ap->a_id && owner_lock->flock == flock;
+		/* An owner cannot conflict with its own ranges. On unlock
+		 * only the matching owner has work to do. */
+		if (same_owner) {
+			owned_link = link;
+			if (unlock)
+				break;
 			continue;
-		for (struct xregion *r = l->ranges; r && r->start < want->end;
-		    r = r->next) {
-			if (r->end <= want->start)
+		}
+		if (unlock || owner_lock->lost)
+			continue;
+		for (struct xregion *region = owner_lock->ranges;
+		    region && region->start < requested->end;
+		    region = region->next) {
+			if (region->end <= requested->start)
 				continue;
-			if (!self && (want->exclusive || r->exclusive) &&
-			    (!conflict || r->start < conflict->start)) {
-				conflict = r;
-				pid = l->pid;
+			if ((requested->exclusive || region->exclusive) &&
+			    (!conflict || region->start < conflict->start)) {
+				conflict = region;
+				pid = owner_lock->pid;
+				/* Owner ranges are ordered by starting offset.
+				 */
+				break;
 			}
 		}
 	}
-	if (mine && (*mine)->lost) {
+	if (owned_link && (*owned_link)->lost) {
 		if (unlock)
-			(void)remove_owner(m, mine, false);
+			(void)remove_owner(mount, owned_link, false);
 		return ESTALE;
 	}
 	if (conflict) {
 		if (!query)
 			return EAGAIN;
-		fl->l_type = conflict->exclusive ? F_WRLCK : F_RDLCK;
-		fl->l_pid = pid;
-		fl->l_whence = SEEK_SET;
-		fl->l_start = conflict->start;
-		fl->l_len = conflict->end == INT64_MAX ?
+		request->l_type = conflict->exclusive ? F_WRLCK : F_RDLCK;
+		request->l_pid = pid;
+		request->l_whence = SEEK_SET;
+		request->l_start = conflict->start;
+		request->l_len = conflict->end == INT64_MAX ?
 		    0 :
 		    conflict->end - conflict->start;
 		return 0;
@@ -484,141 +505,148 @@ lock_attempt(
 	if (query) {
 		/* Do not probe a range already locked by this owner through
 		 * a different FileId. Check the gaps on both sides instead. */
-		struct xregion gap = *want;
-		for (struct xregion *r = mine ? (*mine)->ranges : NULL;
-		    r && r->start < want->end; r = r->next) {
-			if (r->end <= gap.start)
+		struct xregion gap = *requested;
+		for (struct xregion *region =
+			 owned_link ? (*owned_link)->ranges : NULL;
+		    region && region->start < requested->end;
+		    region = region->next) {
+			if (region->end <= gap.start)
 				continue;
-			if (gap.start < r->start) {
-				gap.end = r->start;
-				int e = probe_region(m, node->path, &gap, fl);
-				if (e || fl->l_type != F_UNLCK)
-					return e;
+			if (gap.start < region->start) {
+				gap.end = region->start;
+				int error = probe_region(
+				    mount, node->path, &gap, request);
+				if (error || request->l_type != F_UNLCK)
+					return error;
 			}
-			gap.start = r->end;
+			gap.start = region->end;
 		}
-		gap.end = want->end;
+		gap.end = requested->end;
 		if (gap.start < gap.end)
-			return probe_region(m, node->path, &gap, fl);
-		fl->l_type = F_UNLCK;
+			return probe_region(mount, node->path, &gap, request);
+		request->l_type = F_UNLCK;
 		return 0;
 	}
-	if (unlock && !mine)
+	if (unlock && !owned_link)
 		return 0;
-	forget_handle(m, node);
-	drop_window(m);
-	int e;
-	if (!mine) {
-		l = malloc(sizeof(*l), M_SMBX, M_WAITOK | M_ZERO);
-		l->owner = ap->a_id;
-		l->vp = vp;
-		l->flock = flock;
-		l->pid = flock ? -1 : curproc->p_leader->p_pid;
-		l->generation = m->generation;
-		l->writable = !(vp->v_mount->mnt_flag & MNT_RDONLY);
-		strlcpy(l->path, node->path, sizeof(l->path));
-		e = lock_open(m, l, false);
-		if (e == EACCES && !want->exclusive && l->writable) {
-			l->writable = false;
-			e = lock_open(m, l, false);
+	forget_handle(mount, node);
+	invalidate_read_window(mount);
+	int error;
+	if (!owned_link) {
+		owner_lock =
+		    malloc(sizeof(*owner_lock), M_SMBX, M_WAITOK | M_ZERO);
+		owner_lock->owner = ap->a_id;
+		owner_lock->vp = vp;
+		owner_lock->flock = flock;
+		owner_lock->pid = flock ? -1 : curproc->p_leader->p_pid;
+		owner_lock->generation = mount->generation;
+		owner_lock->writable = !(vp->v_mount->mnt_flag & MNT_RDONLY);
+		strlcpy(owner_lock->path, node->path, sizeof(owner_lock->path));
+		error = open_lock_handle(mount, owner_lock, false);
+		if (error == EACCES && !requested->exclusive &&
+		    owner_lock->writable) {
+			owner_lock->writable = false;
+			error = open_lock_handle(mount, owner_lock, false);
 		}
-		if (e) {
-			free(l, M_SMBX);
-			return e;
+		if (error) {
+			free(owner_lock, M_SMBX);
+			return error;
 		}
-		l->next = m->locks;
-		m->locks = l;
-		mine = &m->locks;
+		owner_lock->next = mount->locks;
+		mount->locks = owner_lock;
+		owned_link = &mount->locks;
 	}
-	l = *mine;
-	if (want->exclusive && !unlock && !l->writable)
+	owner_lock = *owned_link;
+	if (requested->exclusive && !unlock && !owner_lock->writable)
 		return EACCES;
-	e = edit_regions(m, l, want, unlock);
+	error = edit_regions(mount, owner_lock, requested, unlock);
 	/* Close/exit must release the owner even after an uncertain RPC. */
-	if (!l->ranges || (unlock && !want->start && want->end == INT64_MAX)) {
-		int ce = remove_owner(m, mine, true);
-		if (!e)
-			e = ce;
+	if (!owner_lock->ranges ||
+	    (unlock && !requested->start && requested->end == INT64_MAX)) {
+		int close_error = remove_owner(mount, owned_link, true);
+		if (!error)
+			error = close_error;
 	}
-	return e;
+	return error;
 }
 
 static int
 x_advlock(struct vop_advlock_args *ap)
 {
 	struct vnode *vp = ap->a_vp;
-	struct xmount *m;
-	struct flock *fl = ap->a_fl;
-	struct xregion want = { .exclusive = fl->l_type == F_WRLCK };
+	struct xmount *mount;
+	struct flock *request = ap->a_fl;
+	struct xregion requested = { .exclusive = request->l_type == F_WRLCK };
 	bool counted = false;
-	int e;
+	int error;
 
 	if (!(ap->a_flags & (F_POSIX | F_FLOCK)) || (ap->a_flags & F_REMOTE) ||
-	    (fl->l_whence != SEEK_SET && fl->l_whence != SEEK_CUR &&
-	    fl->l_whence != SEEK_END) ||
+	    (request->l_whence != SEEK_SET && request->l_whence != SEEK_CUR &&
+		request->l_whence != SEEK_END) ||
 	    (ap->a_op != F_SETLK && ap->a_op != F_GETLK && ap->a_op != F_UNLCK))
 		return EOPNOTSUPP;
 	/* FreeBSD resolves SEEK_CUR before VOP_ADVLOCK. For SEEK_END,
 	 * bypass cached attributes and sample EOF once per system call.
 	 * A blocking retry must keep its original absolute byte range. */
-	off_t start = fl->l_start;
-	if (fl->l_whence == SEEK_END) {
+	off_t start = request->l_start;
+	if (request->l_whence == SEEK_END) {
 		struct xhandle info;
-		e = vn_lock(vp, LK_SHARED);
-		if (e)
-			return e;
+		error = vn_lock(vp, LK_SHARED);
+		if (error)
+			return error;
 		struct xnode *node = vp->v_data;
 		if (vp->v_type != VREG || !node)
-			e = ESTALE;
+			error = ESTALE;
 		else {
-			m = vp->v_mount->mnt_data;
-			e = m->dirty ? EOPNOTSUPP :
-			    metadata(m, node->path, &info, 0);
+			mount = vp->v_mount->mnt_data;
+			error = mount->dirty ? EOPNOTSUPP :
+					       fetch_or_create_attributes(
+						   mount, node->path, &info, 0);
 		}
 		VOP_UNLOCK(vp);
-		if (e)
-			return e;
+		if (error)
+			return error;
 		if (info.size > INT64_MAX ||
 		    start > INT64_MAX - (off_t)info.size)
 			return EOVERFLOW;
 		start += (off_t)info.size;
 	}
-	if (start < 0 || fl->l_len < -start)
+	if (start < 0 || request->l_len < -start)
 		return EINVAL;
-	if (fl->l_len > INT64_MAX - start)
+	if (request->l_len > INT64_MAX - start)
 		return EOVERFLOW;
-	want.start = start;
-	want.end = fl->l_len ? start + fl->l_len : INT64_MAX;
-	if (fl->l_len < 0) {
-		want.start = want.end;
-		want.end = start;
+	requested.start = start;
+	requested.end = request->l_len ? start + request->l_len : INT64_MAX;
+	if (request->l_len < 0) {
+		requested.start = requested.end;
+		requested.end = start;
 	}
-	if (want.start == want.end)
+	if (requested.start == requested.end)
 		return EINVAL;
 
 	/* VOP_ADVLOCK enters with an unlocked vnode. Pin the mount data
 	 * only for the attempt. A sleeping waiter must not block reclaim
 	 * or keep pointers to a forced-unmounted file system. */
 	for (;;) {
-		e = vn_lock(vp, LK_SHARED);
-		if (e)
-			return e;
+		error = vn_lock(vp, LK_SHARED);
+		if (error)
+			return error;
 		if (vp->v_type != VREG || vp->v_data == NULL) {
 			VOP_UNLOCK(vp);
 			return ESTALE;
 		}
-		m = vp->v_mount->mnt_data;
-		sx_xlock(&m->lock);
-		if (m->dirty)
-			e = EOPNOTSUPP;
-		else if (ap->a_op == F_SETLK && want.exclusive &&
+		mount = vp->v_mount->mnt_data;
+		sx_xlock(&mount->lock);
+		if (mount->dirty)
+			error = EOPNOTSUPP;
+		else if (ap->a_op == F_SETLK && requested.exclusive &&
 		    (vp->v_mount->mnt_flag & MNT_RDONLY))
-			e = EROFS;
+			error = EROFS;
 		else
-			e = lock_attempt(m, ap, &want);
-		sx_xunlock(&m->lock);
+			error = lock_attempt(mount, ap, &requested);
+		sx_xunlock(&mount->lock);
 		VOP_UNLOCK(vp);
-		if (e != EAGAIN || ap->a_op != F_SETLK)
+		if (error != EAGAIN || ap->a_op != F_SETLK)
 			break;
 		if (!counted)
 			atomic_add_int(&locks_conflicts, 1);
@@ -628,10 +656,10 @@ x_advlock(struct vop_advlock_args *ap)
 		/* Local releases signal immediately. Other clients can only be
 		 * observed by retrying the nonblocking SMB request. */
 		atomic_add_int(&locks_waiting, 1);
-		e = tsleep(vp, PCATCH, "smbxlck", MAX(1, hz / 5));
+		error = tsleep(vp, PCATCH, "smbxlck", MAX(1, hz / 5));
 		atomic_subtract_int(&locks_waiting, 1);
-		if (e && e != EWOULDBLOCK)
+		if (error && error != EWOULDBLOCK)
 			break;
 	}
-	return e;
+	return error;
 }

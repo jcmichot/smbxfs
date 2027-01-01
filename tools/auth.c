@@ -9,36 +9,46 @@
 #include "../kmod/x.h"
 
 int
-xs_prepare_key(struct xs_bootstrap *b, const char *password)
+xs_prepare_key(struct xs_bootstrap *config, const char *password)
 {
-	const char *sep = strchr(b->identity, '\\');
-	const char *user = sep ? sep + 1 : b->identity;
-	unsigned dn = sep ? (unsigned)(sep - b->identity) : 0;
-	unsigned un = strlen(user);
-	if (!un || un + dn >= 255 || strlen(password) >= 1024)
+	const char *separator = strchr(config->identity, '\\');
+	const char *user = separator ? separator + 1 : config->identity;
+	unsigned domain_length =
+	    separator ? (unsigned)(separator - config->identity) : 0;
+	unsigned user_length = strlen(user);
+	if (!user_length || user_length + domain_length >= 255 ||
+	    strlen(password) >= 1024)
 		return EINVAL;
-	for (const unsigned char *p = (const unsigned char *)b->identity; *p; p++)
+	for (const unsigned char *p = (const unsigned char *)config->identity;
+	    *p; p++)
 		if (*p >= 128)
 			return EINVAL;
-	uint8_t name[512], pw[2048], nt[16];
-	for (unsigned i = 0; i < un; i++)
-		le16enc(name + 2*i, toupper((unsigned char)user[i]));
-	for (unsigned i = 0; i < dn; i++)
-		le16enc(name + 2*(un+i), b->identity[i]);
-	int len = x_utf16(pw, (const unsigned char *)password);
-	if (len < 0) {
-		explicit_bzero(pw, sizeof(pw));
-		return -len;
+	/* NTLMv2 concatenates the uppercased account with the original
+	 * domain. Both components use UTF-16LE without a separator. */
+	uint8_t identity_utf16[512], password_utf16[2048], nt_hash[16];
+	for (unsigned i = 0; i < user_length; i++)
+		le16enc(
+		    identity_utf16 + 2 * i, toupper((unsigned char)user[i]));
+	for (unsigned i = 0; i < domain_length; i++)
+		le16enc(identity_utf16 + 2 * (user_length + i),
+		    config->identity[i]);
+	int password_bytes =
+	    x_utf16(password_utf16, (const unsigned char *)password);
+	if (password_bytes < 0) {
+		explicit_bzero(password_utf16, sizeof(password_utf16));
+		return -password_bytes;
 	}
-	MD4_CTX ctx;
-	MD4Init(&ctx);
-	MD4Update(&ctx, pw, len);
-	MD4Final(nt, &ctx);
-	explicit_bzero(&ctx, sizeof(ctx));
-	explicit_bzero(pw, sizeof(pw));
-	unsigned size;
-	int ok = HMAC(EVP_md5(), nt, 16, name, 2*(un+dn), b->response_key,
-	    &size) != NULL && size == 16;
-	explicit_bzero(nt, sizeof(nt));
-	return ok ? 0 : EIO;
+	MD4_CTX digest;
+	MD4Init(&digest);
+	MD4Update(&digest, password_utf16, password_bytes);
+	MD4Final(nt_hash, &digest);
+	explicit_bzero(&digest, sizeof(digest));
+	explicit_bzero(password_utf16, sizeof(password_utf16));
+	unsigned key_bytes;
+	int derived = HMAC(EVP_md5(), nt_hash, 16, identity_utf16,
+			  2 * (user_length + domain_length),
+			  config->response_key, &key_bytes) != NULL &&
+	    key_bytes == 16;
+	explicit_bzero(nt_hash, sizeof(nt_hash));
+	return derived ? 0 : EIO;
 }

@@ -9,49 +9,54 @@
  * storage until the receive thread retires the stack ticket.
  */
 static int
-private_packet(struct xmount *m, struct xhandle *f, const char *path,
-    unsigned access, unsigned disp)
+private_packet(struct xmount *mount, struct xhandle *handle, const char *path,
+    unsigned access, unsigned disposition)
 {
-	struct xs_mux *q = m->mux;
-	unsigned room = path ? 2 * MAXPATHLEN + 256 : 256;
+	struct xs_mux *queue = mount->mux;
+	/* Reserve framing, CREATE fields, digest scratch and at most
+	 * two UTF-16LE bytes per UTF-8 input byte. CLOSE has no name. */
+	size_t room = 256 + (path ? 2 * strlen(path) : 0);
 	uint8_t *packet = malloc(room + 256, M_SMBX, M_WAITOK);
-	struct xs_call c = {
+	struct xs_call call = {
 		.cmd = path ? 5 : 6, .reply = packet + room, .capacity = 256
 	};
-	uint8_t *b = packet + 120;
-	int n = path ? x_open(b, 0, path, access, disp) : x_close(b, 0, f);
-	if (disp == 2 && access == 0x100081 && n > 0)
-		le32enc(b + 40, 1);
-	mtx_lock(&q->q);
+	uint8_t *body = packet + 120;
+	int body_size = path ? x_open(body, 0, path, access, disposition) :
+			       x_close(body, 0, handle);
+	if (disposition == 2 && access == 0x100081 && body_size > 0)
+		le32enc(body + 40, 1);
+	mtx_lock(&queue->q);
 	/* Count active callers, including those still waiting for a send slot.
 	 */
-	record_peak(&meta_peak, ++q->meta);
-	mtx_unlock(&q->q);
-	int e = n < 0 ? -n : mux_send(m, &c, b, n);
-	if (!e)
-		e = mux_wait(q, &c);
-	if (!e && path) {
-		e = x_opened(c.reply, c.len, 0, f);
-		if (!e)
-			f->generation = m->generation;
+	record_peak(&meta_peak, ++queue->meta);
+	mtx_unlock(&queue->q);
+	int error = body_size < 0 ? -body_size :
+				    mux_send(mount, &call, body, body_size);
+	if (!error)
+		error = mux_wait(queue, &call);
+	if (!error && path) {
+		error = x_opened(call.reply, call.len, 0, handle);
+		if (!error)
+			handle->generation = mount->generation;
 	}
-	mtx_lock(&q->q);
-	q->meta--;
-	mtx_unlock(&q->q);
+	mtx_lock(&queue->q);
+	queue->meta--;
+	mtx_unlock(&queue->q);
 	free(packet, M_SMBX);
-	return e;
+	return error;
 }
 
 /* CLOSE may run after session replacement. Its old FileId no longer
  * belongs to this tree. Discard it without sending a remote operation. */
 static int
-private_rpc(struct xmount *m, struct xhandle *f, const char *path,
-    unsigned access, unsigned disp)
+private_rpc(struct xmount *mount, struct xhandle *handle, const char *path,
+    unsigned access, unsigned disposition)
 {
-	sx_slock(&m->gate);
-	int e = 0;
-	if (path || f->generation == m->generation)
-		e = private_packet(m, f, path, access, disp);
-	sx_sunlock(&m->gate);
-	return e;
+	sx_slock(&mount->gate);
+	int error = 0;
+	if (path || handle->generation == mount->generation)
+		error =
+		    private_packet(mount, handle, path, access, disposition);
+	sx_sunlock(&mount->gate);
+	return error;
 }

@@ -14,26 +14,27 @@ static const char *const names[] = { "1.0", "2.0.2", "2.1", "3.0", "3.0.2",
  * elements, whitespace and duplicate dialects.
  */
 int
-x_parse(const char *s, unsigned *out)
+x_parse(const char *input, unsigned *output)
 {
-	unsigned mask = 0, i;
+	unsigned mask = 0, dialect;
 	const char *end;
-	size_t n;
+	size_t token_size;
 
 	do {
-		end = strchr(s, ',');
-		n = end ? (size_t)(end - s) : strlen(s);
-		for (i = 0; i < 6; i++)
-			if (strlen(names[i]) == n && !memcmp(s, names[i], n))
+		end = strchr(input, ',');
+		token_size = end ? (size_t)(end - input) : strlen(input);
+		for (dialect = 0; dialect < 6; dialect++)
+			if (strlen(names[dialect]) == token_size &&
+			    !memcmp(input, names[dialect], token_size))
 				break;
-		if (i == 6 || (mask & (1u << i)))
+		if (dialect == 6 || (mask & (1u << dialect)))
 			return EINVAL;
-		mask |= 1u << i;
+		mask |= 1u << dialect;
 		if (!end)
 			break;
-		s = end + 1;
+		input = end + 1;
 	} while (1);
-	*out = mask;
+	*output = mask;
 	return 0;
 }
 
@@ -42,19 +43,19 @@ x_parse(const char *s, unsigned *out)
  * read independent of the order used to set it.
  */
 void
-x_format(unsigned mask, char *out)
+x_format(unsigned mask, char *output)
 {
-	char *start = out;
-	for (unsigned i = 0; i < 6; i++) {
-		if (!(mask & (1u << i)))
+	char *start = output;
+	for (unsigned dialect = 0; dialect < 6; dialect++) {
+		if (!(mask & (1u << dialect)))
 			continue;
-		if (out != start)
-			*out++ = ',';
-		size_t len = strlen(names[i]);
-		memcpy(out, names[i], len);
-		out += len;
+		if (output != start)
+			*output++ = ',';
+		size_t len = strlen(names[dialect]);
+		memcpy(output, names[dialect], len);
+		output += len;
 	}
-	*out = 0;
+	*output = 0;
 }
 
 /*
@@ -67,8 +68,8 @@ x_change(unsigned *current, unsigned requested, const unsigned *active)
 {
 	if (!requested || requested & ~X_ALL)
 		return EINVAL;
-	for (unsigned i = 0; i < 6; i++)
-		if (active[i] && !(requested & (1u << i)))
+	for (unsigned dialect = 0; dialect < 6; dialect++)
+		if (active[dialect] && !(requested & (1u << dialect)))
 			return EBUSY;
 	*current = requested;
 	return 0;

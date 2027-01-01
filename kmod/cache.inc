@@ -12,36 +12,40 @@ SYSCTL_UINT(
     _vfs_smbxfs, OID_AUTO, pages, CTLFLAG_RD, &paged, 0, "Pages loaded");
 
 /*
- * Caller holds m->lock across WRITE and CLOSE. A short WRITE leaves the server
- * state uncertain. Preserve the first failure in d->error and keep the extent
- * so later flushes report the failure without resending the data.
+ * Caller holds mount->lock across WRITE and CLOSE. A short WRITE leaves the
+ * server state uncertain. Preserve the first failure in extent->error and keep
+ * the extent so later flushes report the failure without resending the data.
  */
 static int
-flush_extent(struct xmount *m)
+flush_extent(struct xmount *mount)
 {
-	struct dirty_extent *d = m->dirty;
-	if (!d || !d->used)
+	struct dirty_extent *extent = mount->dirty;
+	if (!extent || !extent->used)
 		return 0;
-	if (d->error)
-		return d->error;
-	bool old = !m->dialect;
-	unsigned len, start;
-	int n = x_io(m->body, old, &d->file, true, d->offset, d->used);
-	if (n < 0)
-		return d->error = -n;
-	memcpy(m->body + n, d->bytes, d->used);
-	int e = rpc(m, old ? 0x2f : 9, n + d->used, &len);
-	if (!e &&
-	    x_done(m->body, len, old, true, d->used, &start) != (int)d->used)
-		e = EIO;
-	if (!e)
-		e = remote_close(m, &d->file);
-	XD(m, XD_RESULT(XD_CACHE, e), "flush bytes=%u errno=%d",
-	    (unsigned)d->used, e);
-	if (e)
-		return d->error = e;
+	if (extent->error)
+		return extent->error;
+	bool legacy = !mount->dialect;
+	unsigned reply_bytes, start;
+	int bytes = x_io(mount->body, legacy, &extent->file, true,
+	    extent->offset, extent->used);
+	if (bytes < 0)
+		return extent->error = -bytes;
+	memcpy(mount->body + bytes, extent->bytes, extent->used);
+	int error =
+	    rpc(mount, legacy ? 0x2f : 9, bytes + extent->used, &reply_bytes);
+	record_local_write(extent->path_hash);
+	if (!error &&
+	    x_done(mount->body, reply_bytes, legacy, true, extent->used,
+		&start) != (int)extent->used)
+		error = EIO;
+	if (!error)
+		error = remote_close(mount, &extent->file);
+	XD(mount, XD_RESULT(XD_CACHE, error), "flush bytes=%u errno=%d",
+	    (unsigned)extent->used, error);
+	if (error)
+		return extent->error = error;
 	atomic_add_int(&flushes, 1);
-	d->used = 0;
+	extent->used = 0;
 	return 0;
 }
 
@@ -51,43 +55,44 @@ flush_extent(struct xmount *m)
  * before accepting any bytes from the caller.
  */
 static int
-stage_extent(struct xmount *m, struct xnode *node, struct uio *u)
+stage_extent(struct xmount *mount, struct xnode *node, struct uio *uio)
 {
-	struct dirty_extent *d = m->dirty;
-	int e = 0;
-	sx_xlock(&m->lock);
-	if (d->used &&
-	    (strcmp(d->path, node->path) ||
-		d->offset + d->used != (uint64_t)u->uio_offset ||
-		d->used + u->uio_resid > m->chunk))
-		e = flush_extent(m);
-	if (!e && d->error)
-		e = d->error;
-	if (!e && !d->used) {
-		drop_window(m);
-		e = remote_open(m, node->path, &d->file, 0x100082, 1);
-		d->offset = u->uio_offset;
-		strlcpy(d->path, node->path, sizeof(d->path));
+	struct dirty_extent *extent = mount->dirty;
+	int error = 0;
+	sx_xlock(&mount->lock);
+	if (extent->used &&
+	    (strcmp(extent->path, node->path) ||
+		extent->offset + extent->used != (uint64_t)uio->uio_offset ||
+		extent->used + uio->uio_resid > mount->chunk))
+		error = flush_extent(mount);
+	if (!error && extent->error)
+		error = extent->error;
+	if (!error && !extent->used) {
+		invalidate_read_window(mount);
+		error =
+		    remote_open(mount, node->path, &extent->file, 0x100082, 1);
+		extent->path_hash = node->hash;
+		extent->offset = uio->uio_offset;
+		strlcpy(extent->path, node->path, sizeof(extent->path));
 	}
-	if (!e) {
-		unsigned n = u->uio_resid;
+	if (!error) {
+		unsigned bytes = uio->uio_resid;
 		/*
-		 * A fault while copying leaves d->used and the caller's uio
-		 * unchanged. Discard a newly opened handle if no bytes were
+		 * A fault while copying leaves extent->used and the caller's
+		 * uio unchanged. Discard a newly opened handle if no bytes were
 		 * staged.
 		 */
-		struct uio *copy = cloneuio(u);
-		e = uiomove(d->bytes + d->used, n, copy);
-		freeuio(copy);
-		if (!e) {
-			d->used += n;
-			advance_write(u, n);
+		error =
+		    stage_write_bytes(uio, extent->bytes + extent->used, bytes);
+		if (!error) {
+			extent->used += bytes;
+			advance_write(uio, bytes);
 			atomic_add_int(&delayed, 1);
-		} else if (!d->used)
-			(void)remote_close(m, &d->file);
+		} else if (!extent->used)
+			(void)remote_close(mount, &extent->file);
 	}
-	sx_xunlock(&m->lock);
-	return e;
+	sx_xunlock(&mount->lock);
+	return error;
 }
 
 /*
@@ -97,9 +102,9 @@ stage_extent(struct xmount *m, struct xnode *node, struct uio *u)
 static int
 x_fsync(struct vop_fsync_args *ap)
 {
-	struct xmount *m = ap->a_vp->v_mount->mnt_data;
-	sx_xlock(&m->lock);
-	int e = flush_extent(m);
-	sx_xunlock(&m->lock);
-	return e;
+	struct xmount *mount = ap->a_vp->v_mount->mnt_data;
+	sx_xlock(&mount->lock);
+	int error = flush_extent(mount);
+	sx_xunlock(&mount->lock);
+	return error;
 }

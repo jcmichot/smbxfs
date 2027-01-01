@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause
- * Private credential lookup for mount_smbxfs and smbxutil. The caller has already
- * checked the real UID and disabled core dumps. Never log file contents.
+ * Private credential lookup for mount_smbxfs and smbxutil. The caller has
+ * already checked the real UID and disabled core dumps. Never log file
+ * contents.
  */
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -12,10 +13,11 @@
  * Fold case only for lookup, including any domain prefix.
  * Preserve both the supplied identity and the password bytes. */
 static int
-rc_lookup(char *text, const char *host, const char *user, char *out, size_t cap)
+rc_lookup(char *text, const char *host, const char *user, char *password,
+    size_t capacity)
 {
 	char *line;
-	int active = 0, found = 0;
+	int matching_section = 0, found = 0;
 
 	while ((line = strsep(&text, "\n")) != NULL) {
 		line += strspn(line, " \t");
@@ -25,8 +27,9 @@ rc_lookup(char *text, const char *host, const char *user, char *out, size_t cap)
 		if (!len || *line == '#' || *line == ';')
 			continue;
 		if (*line == '[') {
-			active = 0;
-			while (len && (line[len - 1] == ' ' || line[len - 1] == '\t'))
+			matching_section = 0;
+			while (len &&
+			    (line[len - 1] == ' ' || line[len - 1] == '\t'))
 				len--;
 			if (len < 2 || line[len - 1] != ']') {
 				errno = EINVAL;
@@ -37,23 +40,25 @@ rc_lookup(char *text, const char *host, const char *user, char *out, size_t cap)
 			if (!login)
 				continue;
 			*login++ = '\0';
-			active = !strcasecmp(line + 1, host) &&
+			matching_section = !strcasecmp(line + 1, host) &&
 			    !strcasecmp(login, user);
 			continue;
 		}
-		if (!active || strncasecmp(line, "password", 8))
+		if (!matching_section || strncasecmp(line, "password", 8))
 			continue;
 		char *value = line + 8;
 		value += strspn(value, " \t");
 		if (*value != '=')
 			continue;
-		/* Preserve spaces, equals signs and comment characters verbatim. */
+		/* Preserve spaces, equals signs and comment characters
+		 * verbatim. */
 		value++;
-		if (found || strlen(value) >= cap) {
+		size_t value_bytes = strlen(value);
+		if (found || value_bytes >= capacity) {
 			errno = found ? EINVAL : EOVERFLOW;
 			return -1;
 		}
-		strcpy(out, value);
+		memcpy(password, value, value_bytes + 1);
 		found = 1;
 	}
 	return found;
@@ -66,88 +71,91 @@ typedef int (*rc_visit)(char *, void *);
 static int
 rc_load(rc_visit visit, void *arg, const char *path)
 {
-	const size_t max = 1024 * 1024;
-	struct stat st;
+	const size_t max_bytes = 1024 * 1024;
+	struct stat metadata;
 	size_t used = 0;
 	int result = -1;
-	char *buf = NULL;
+	char *contents = NULL;
 	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0)
 		return errno == ENOENT ? 0 : -1;
-	if (fstat(fd, &st))
+	if (fstat(fd, &metadata))
 		goto done;
-	if (!S_ISREG(st.st_mode) || st.st_uid != getuid() ||
-	    ((st.st_mode & 07777) != 0600 && (st.st_mode & 07777) != 0400)) {
+	if (!S_ISREG(metadata.st_mode) || metadata.st_uid != getuid() ||
+	    ((metadata.st_mode & 07777) != 0600 &&
+		(metadata.st_mode & 07777) != 0400)) {
 		errno = EPERM;
 		goto done;
 	}
-	buf = malloc(max + 1);
-	if (!buf)
+	contents = malloc(max_bytes + 1);
+	if (!contents)
 		goto done;
-	while (used <= max) {
-		ssize_t n = read(fd, buf + used, max + 1 - used);
-		if (n < 0 && errno == EINTR)
+	while (used <= max_bytes) {
+		ssize_t bytes_read =
+		    read(fd, contents + used, max_bytes + 1 - used);
+		if (bytes_read < 0 && errno == EINTR)
 			continue;
-		if (n < 0)
+		if (bytes_read < 0)
 			goto done;
-		if (!n)
+		if (!bytes_read)
 			break;
-		used += n;
+		used += bytes_read;
 	}
-	if (used > max || memchr(buf, 0, used)) {
-		errno = used > max ? EFBIG : EINVAL;
+	if (used > max_bytes || memchr(contents, 0, used)) {
+		errno = used > max_bytes ? EFBIG : EINVAL;
 		goto done;
 	}
-	buf[used] = '\0';
-	result = visit(buf, arg);
-done:
-	{
-		int saved = errno;
-		if (buf) {
-			explicit_bzero(buf, used);
-			free(buf);
-		}
-		close(fd);
-		errno = saved;
+	contents[used] = '\0';
+	result = visit(contents, arg);
+done: {
+	int saved_errno = errno;
+	if (contents) {
+		explicit_bzero(contents, used);
+		free(contents);
 	}
+	close(fd);
+	errno = saved_errno;
+}
 	return result;
 }
 
 struct rc_match {
 	const char *host, *user;
-	char *out;
-	size_t cap;
+	char *password;
+	size_t capacity;
 };
 
 static int
-rc_find(char *buf, void *arg)
+rc_find(char *contents, void *arg)
 {
-	struct rc_match *m = arg;
-	return rc_lookup(buf, m->host, m->user, m->out, m->cap);
+	struct rc_match *match = arg;
+	return rc_lookup(contents, match->host, match->user, match->password,
+	    match->capacity);
 }
 
 static int
-rc_read(const char *path, const char *host, const char *user, char *out, size_t cap)
+rc_read(const char *path, const char *host, const char *user, char *password,
+    size_t capacity)
 {
-	struct rc_match m = {host, user, out, cap};
-	int ret = rc_load(rc_find, &m, path);
-	if (ret < 0)
-		explicit_bzero(out, cap);
-	return ret;
+	struct rc_match match = { host, user, password, capacity };
+	int result = rc_load(rc_find, &match, path);
+	if (result < 0)
+		explicit_bzero(password, capacity);
+	return result;
 }
 
 /* Resolve the account home rather than trusting HOME inherited via sudo. */
 static int
-rc_password(const char *host, const char *user, char *out, size_t cap)
+rc_password(const char *host, const char *user, char *password, size_t capacity)
 {
 	char path[PATH_MAX];
-	struct passwd *pw = getpwuid(getuid());
-	if (!pw || !pw->pw_dir || pw->pw_dir[0] != '/')
+	struct passwd *account = getpwuid(getuid());
+	if (!account || !account->pw_dir || account->pw_dir[0] != '/')
 		return 0;
-	int n = snprintf(path, sizeof(path), "%s/.nsmbrc", pw->pw_dir);
+	int n = snprintf(path, sizeof(path), "%s/.nsmbrc", account->pw_dir);
 	if (n < 0 || (size_t)n >= sizeof(path)) {
 		errno = ENAMETOOLONG;
 		return -1;
 	}
-	return rc_read(path, host, user, out, cap);
+	return rc_read(path, host, user, password, capacity);
 }

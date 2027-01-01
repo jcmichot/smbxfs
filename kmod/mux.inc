@@ -7,12 +7,13 @@
 #include "compound.h"
 #define XS_SLOTS 32
 #define XS_RX (XS_MAX_IO + 4096)
+#define XS_SMALL_FRAME 4096
 
 /*
  * A slot borrows this caller-owned object from submission through completion.
  * Keep its address stable because the waiter sleeps on it. A READ can return
  * inline bytes, an owned linear allocation, or a detached mbuf chain. A WRITE
- * hands its payload chain to send_payload before waiting.
+ * hands its payload chain to send_write_chain before waiting.
  */
 struct xs_call {
 	struct xmount *source; /* Owns the ticket and its reply buffer. */
@@ -21,6 +22,7 @@ struct xs_call {
 	struct mbuf *payload;
 	uint64_t group;
 	bool related;
+	bool capture; /* Synchronous RPC may take a large linear reply. */
 	unsigned cmd, len, capacity;
 	uint8_t *reply;
 	int error;
@@ -38,13 +40,18 @@ struct xs_mux {
 	struct mtx q;
 	struct cv event;
 	struct xs_call *slot[XS_SLOTS];
-	unsigned latency_us; /* Smoothed READ completion time for this session. */
+	unsigned latency_us; /* Smoothed READ completion time. */
 	unsigned watchers; /* Readers with an outstanding read lease. */
 	unsigned active, users, meta, epoch, sndroom;
 	uint8_t *spare[2];
 	struct mbuf *inbox; /* accessed by the receive thread alone */
 	bool stop, exited;
 	int error;
+
+	/* The caller of rpc() already serializes access to the mount packet.
+	 * A distinct reply area prevents an early reply from overwriting the
+	 * packet while the socket still consumes it. */
+	uint8_t rpc_reply[XS_SMALL_FRAME];
 };
 
 #include "lane_stats.inc"
@@ -74,9 +81,9 @@ mux_setting(SYSCTL_HANDLER_ARGS)
 {
 	unsigned *setting = arg1;
 	int value = atomic_load_acq_int(setting);
-	int e = sysctl_handle_int(oidp, &value, 0, req);
-	if (e || !req->newptr)
-		return e;
+	int error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error || !req->newptr)
+		return error;
 	if (value < 1 || value > arg2 || (setting == &block_kib && value % 64))
 		return EINVAL;
 	atomic_store_rel_int(setting, value);
@@ -98,11 +105,11 @@ XS_STAT(gcm_sessions, "AES-128-GCM mounts");
  * observed peak remains below the candidate.
  */
 static void
-record_peak(unsigned *p, unsigned value)
+record_peak(unsigned *counter, unsigned value)
 {
-	unsigned v = atomic_load_acq_int(p);
-	while (v < value && !atomic_cmpset_int(p, v, value))
-		v = atomic_load_acq_int(p);
+	unsigned observed = atomic_load_acq_int(counter);
+	while (observed < value && !atomic_cmpset_int(counter, observed, value))
+		observed = atomic_load_acq_int(counter);
 }
 
 /*
@@ -111,25 +118,25 @@ record_peak(unsigned *p, unsigned value)
  * space. The caller still owns each reply and any attached payload.
  */
 static void
-mux_fail(struct xs_mux *q, int e)
+mux_fail(struct xs_mux *queue, int error)
 {
-	mtx_assert(&q->q, MA_OWNED);
-	if (!q->error) {
-		atomic_add_int(&q->epoch, 1);
-		q->error = e;
+	mtx_assert(&queue->q, MA_OWNED);
+	if (!queue->error) {
+		atomic_add_int(&queue->epoch, 1);
+		queue->error = error;
 	}
 	for (unsigned i = 0; i < XS_SLOTS; i++) {
-		struct xs_call *c = q->slot[i];
-		if (!c)
+		struct xs_call *call = queue->slot[i];
+		if (!call)
 			continue;
-		c->error = q->error;
-		c->complete = true;
-		q->slot[i] = NULL;
-		if (c->waiting)
-			wakeup_one(c);
+		call->error = queue->error;
+		call->complete = true;
+		queue->slot[i] = NULL;
+		if (call->waiting)
+			wakeup_one(call);
 	}
-	q->active = 0;
-	cv_broadcast(&q->event);
+	queue->active = 0;
+	cv_broadcast(&queue->event);
 }
 
 /*
@@ -138,17 +145,17 @@ mux_fail(struct xs_mux *q, int e)
  * receive indicates connection shutdown.
  */
 static int
-mux_fill(struct xmount *m)
+mux_fill(struct xmount *mount)
 {
-	struct uio u = { .uio_resid = 128 * 1024,
+	struct uio receive_uio = { .uio_resid = 128 * 1024,
 		.uio_rw = UIO_READ,
 		.uio_segflg = UIO_SYSSPACE,
 		.uio_td = curthread };
 	int flags = 0;
-	int e = soreceive(
-	    m->so, NULL, &u, &m->mux->inbox, NULL, &flags);
-	if (e || !m->mux->inbox)
-		return e ? e : ENOTCONN;
+	int error = soreceive(
+	    mount->so, NULL, &receive_uio, &mount->mux->inbox, NULL, &flags);
+	if (error || !mount->mux->inbox)
+		return error ? error : ENOTCONN;
 	atomic_add_int(&rx_chains, 1);
 	return 0;
 }
@@ -160,22 +167,24 @@ mux_fill(struct xmount *m)
  * and retain any suffix for the next field or TCP record.
  */
 static int
-mux_take(struct xmount *m, uint8_t *dst, unsigned left)
+mux_read_exact(struct xmount *mount, uint8_t *destination, unsigned remaining)
 {
-	struct xs_mux *q = m->mux;
-	while (left) {
-		int e;
-		if (!q->inbox && (e = mux_fill(m)))
-			return e;
-		struct mbuf *b = q->inbox;
-		unsigned n = MIN((unsigned)b->m_len, left);
-		memcpy(dst, mtod(b, uint8_t *), n);
-		dst += n;
-		left -= n;
-		b->m_data += n;
-		b->m_len -= n;
-		if (!b->m_len)
-			q->inbox = m_free(b);
+	struct xs_mux *queue = mount->mux;
+	while (remaining) {
+		int error;
+		if (!queue->inbox && (error = mux_fill(mount)))
+			return error;
+		struct mbuf *segment = queue->inbox;
+		unsigned copied = MIN((unsigned)segment->m_len, remaining);
+		memcpy(destination, mtod(segment, uint8_t *), copied);
+		destination += copied;
+		remaining -= copied;
+		if (copied == (unsigned)segment->m_len)
+			queue->inbox = m_free(segment);
+		else {
+			segment->m_data += copied;
+			segment->m_len -= copied;
+		}
 	}
 	return 0;
 }
@@ -187,92 +196,103 @@ mux_take(struct xmount *m, uint8_t *dst, unsigned left)
  * including on an error path.
  */
 static int
-mux_frame(struct xmount *m, uint8_t **buf, unsigned lengths[XS_PARTS],
-    unsigned *count, bool *pooled, struct mbuf **chain)
+mux_receive_frame(struct xmount *mount, uint8_t **buffer,
+    unsigned lengths[XS_PARTS], unsigned *count, bool *pooled,
+    struct mbuf **chain)
 {
-	unsigned tr = m->session.seal ? 52 : 0;
+	unsigned transform_size = mount->session.seal ? 52 : 0;
 	uint8_t prefix[4];
-	int e = mux_take(m, prefix, 4);
-	if (e)
-		return e;
-	unsigned n = be32dec(prefix);
-	if ((n < tr + 64 && n != 108) || n > XS_RX + tr + 64)
+	int error = mux_read_exact(mount, prefix, 4);
+	if (error)
+		return error;
+	unsigned record_size = be32dec(prefix);
+	if ((record_size < transform_size + 64 && record_size != 108) ||
+	    record_size > XS_RX + transform_size + 64)
 		return EPROTO;
-	uint8_t *p = *buf + 56;
-	unsigned have = 0;
+	uint8_t *message = *buffer + 56;
+	unsigned consumed = 0;
 	/*
 	 * For a large signed READ, inspect the fixed header only to choose the
-	 * representation. signed_read verifies the whole record before the
-	 * receiver can publish it. Other replies retain the bytes already
+	 * representation. receive_signed_read verifies the whole record before
+	 * the receiver can publish it. Other replies retain the bytes already
 	 * consumed.
 	 */
-	if (n > 4096) {
-		if (!tr && m->dialect < 3) {
-			if ((e = mux_take(m, p, 80)))
-				return e;
-			have = 80;
-			if (!memcmp(p, "\xfeSMB", 4) && le16dec(p + 4) == 64 &&
-			    !le32dec(p + 8) && le16dec(p + 12) == 8 &&
-			    (p[16] & 9) == 9 && !le32dec(p + 20) &&
-			    le64dec(p + 40) == m->session.sid) {
-				lengths[0] = n;
+	if (record_size > XS_SMALL_FRAME) {
+		if (!transform_size && mount->dialect < 3) {
+			if ((error = mux_read_exact(mount, message, 80)))
+				return error;
+			consumed = 80;
+			if (!memcmp(message, "\xfeSMB", 4) &&
+			    le16dec(message + 4) == 64 &&
+			    !le32dec(message + 8) &&
+			    le16dec(message + 12) == 8 &&
+			    (message[16] & 9) == 9 && !le32dec(message + 20) &&
+			    le64dec(message + 40) == mount->session.sid) {
+				lengths[0] = record_size;
 				*count = 1;
-				return signed_read(m, p, n, chain);
+				return receive_signed_read(
+				    mount, message, record_size, chain);
 			}
 		}
-		*buf = io_buffer(m->mux, n + 152, false, pooled);
-		if (have)
-			memcpy(*buf + 56, p, have);
-		p = *buf + 56;
+		*buffer =
+		    io_buffer(mount->mux, record_size + 152, false, pooled);
+		if (consumed)
+			memcpy(*buffer + 56, message, consumed);
+		message = *buffer + 56;
 	}
-	uint8_t *frame = p - tr - 4;
-	if ((e = mux_take(m, frame + 4 + have, n - have)))
-		return e;
-	if (discard_hint(frame + 4, n)) {
-		atomic_add_int(&m->mux->epoch, 1);
-		XD(m, XD_CACHE, "lease_break");
+	uint8_t *frame = message - transform_size - 4;
+	if ((error = mux_read_exact(
+		 mount, frame + 4 + consumed, record_size - consumed)))
+		return error;
+	if (discard_hint(frame + 4, record_size)) {
+		atomic_add_int(&mount->mux->epoch, 1);
+		XD(mount, XD_CACHE, "lease_break");
 		atomic_add_int(&breaks_seen, 1);
 		*count = 0; /* consumed notification, no pending call */
 		return 0;
 	}
-	if (n < tr + 64)
+	if (record_size < transform_size + 64)
 		return EPROTO;
-	if (tr &&
-	    (memcmp(frame + 4, "\xfdSMB", 4) || le32dec(frame + 40) != n - tr ||
-		le16dec(frame + 46) != 1 ||
-		le64dec(frame + 48) != m->session.sid))
+	if (transform_size &&
+	    !valid_transform(mount, frame + 4, record_size - transform_size))
 		return EPROTO;
-	if (tr && (e = protect(m, p, n - tr, false)))
-		return e;
+	if (transform_size &&
+	    (error = protect(
+		 mount, message, record_size - transform_size, false)))
+		return error;
 	/*
 	 * An encrypted record authenticates all members together. For
 	 * cleartext, validate the framing first, then verify each member using
 	 * its padded length.
 	 */
-	int parts = xs_parts(p, n - tr, lengths);
+	int parts = xs_parts(message, record_size - transform_size, lengths);
 	if (parts < 0)
 		return -parts;
 	*count = parts;
 	for (unsigned i = 0; i < *count; i++) {
-		unsigned len = lengths[i];
-		bool pending = !tr && *count == 1 && le32dec(p + 8) == 0x103 &&
-		    (p[16] & 2);
-		if (!tr && !pending) {
+		unsigned part_size = lengths[i];
+		bool pending = !transform_size && *count == 1 &&
+		    le32dec(message + 8) == 0x103 && (message[16] & 2);
+		if (!transform_size && !pending) {
 			/* The digest scratch overlaps the next header. Restore
 			 * it before inspecting any subsequent member of the
 			 * chain. */
-			uint8_t save[32];
+			uint8_t next_header[32];
 			if (i + 1 < *count)
-				memcpy(save, p + len, sizeof(save));
-			if (!(p[16] & 8) || (e = protect(m, p, len, false)))
-				return e ? e : EAUTH;
+				memcpy(next_header, message + part_size,
+				    sizeof(next_header));
+			if (!(message[16] & 8) ||
+			    (error = protect(mount, message, part_size, false)))
+				return error ? error : EAUTH;
 			if (i + 1 < *count)
-				memcpy(p + len, save, sizeof(save));
+				memcpy(message + part_size, next_header,
+				    sizeof(next_header));
 		}
-		if (le64dec(p + 40) != m->session.sid &&
-		    !(i && (p[16] & 4) && le64dec(p + 40) == UINT64_MAX))
+		if (le64dec(message + 40) != mount->session.sid &&
+		    !(i && (message[16] & 4) &&
+			le64dec(message + 40) == UINT64_MAX))
 			return EPROTO;
-		p += len;
+		message += part_size;
 	}
 	return 0;
 }
@@ -283,24 +303,27 @@ mux_frame(struct xmount *m, uint8_t **buf, unsigned lengths[XS_PARTS],
  * consecutive. Separate replies use ordinary MessageId lookup.
  */
 static int
-mux_group(
-    struct xs_mux *q, const uint8_t *p, const unsigned *lengths, unsigned count)
+mux_check_group(struct xs_mux *queue, const uint8_t *message,
+    const unsigned *lengths, unsigned count)
 {
-	uint64_t first = le64dec(p + 24), group = 0;
+	uint64_t first_mid = le64dec(message + 24), group = 0;
 	for (unsigned i = 0; i < count; i++) {
-		if (first > UINT64_MAX - i || le64dec(p + 24) != first + i)
+		if (first_mid > UINT64_MAX - i ||
+		    le64dec(message + 24) != first_mid + i)
 			return EPROTO;
-		struct xs_call *c = NULL;
+		struct xs_call *call = NULL;
 		for (unsigned j = 0; j < XS_SLOTS; j++)
-			if (q->slot[j] && q->slot[j]->t.mid == first + i) {
-				c = q->slot[j];
+			if (queue->slot[j] &&
+			    queue->slot[j]->t.mid == first_mid + i) {
+				call = queue->slot[j];
 				break;
 			}
-		if (!c || !c->related || le16dec(p + 12) != c->cmd ||
-		    (i && c->group != group))
+		if (!call || !call->related ||
+		    le16dec(message + 12) != call->cmd ||
+		    (i && call->group != group))
 			return EPROTO;
-		group = c->group;
-		p += lengths[i];
+		group = call->group;
+		message += lengths[i];
 	}
 	return 0;
 }
@@ -311,58 +334,67 @@ mux_group(
  * accounting error returns to the reader to fail the connection.
  */
 static int
-mux_complete(struct xmount *m, uint8_t *p, unsigned length, uint8_t **owner,
-    bool pooled, struct mbuf **chain)
+mux_complete(struct xmount *mount, uint8_t *message, unsigned length,
+    uint8_t **owner, bool pooled, struct mbuf **chain)
 {
-	struct xs_mux *q = m->mux;
-	uint64_t id = le64dec(p + 24), first = UINT64_MAX;
+	struct xs_mux *queue = mount->mux;
+	uint64_t message_id = le64dec(message + 24), oldest_mid = UINT64_MAX;
 	/* Only R leases are requested. An ACK-required break is unsupported. */
-	if (id == UINT64_MAX && le16dec(p + 12) == 18 && !le32dec(p + 8)) {
-		if (length < 44 || le16dec(p + 64) != 44 ||
-		    (le32dec(p + 68) & 1))
+	if (message_id == UINT64_MAX && le16dec(message + 12) == 18 &&
+	    !le32dec(message + 8)) {
+		if (length < 44 || le16dec(message + 64) != 44 ||
+		    (le32dec(message + 68) & 1))
 			return EPROTO;
-		XD(m, XD_CACHE, "lease_break");
-		atomic_add_int(&q->epoch, 1);
+		XD(mount, XD_CACHE, "lease_break");
+		atomic_add_int(&queue->epoch, 1);
 		atomic_add_int(&breaks_seen, 1);
 		return 0;
 	}
-	unsigned slot = XS_SLOTS;
-	for (unsigned i = 0; i < XS_SLOTS; i++) {
-		if (!q->slot[i])
+	/*
+	 * Slots are reused from the low end and can contain holes. Stop once
+	 * every live ticket has been examined. The minimum ID still matters
+	 * for the out-of-order counter even after we have found a match.
+	 */
+	unsigned slot = XS_SLOTS, remaining = queue->active;
+	for (unsigned i = 0; i < XS_SLOTS && remaining; i++) {
+		struct xs_call *candidate = queue->slot[i];
+		if (!candidate)
 			continue;
-		first = MIN(first, q->slot[i]->t.mid);
-		if (q->slot[i]->t.mid == id)
+		remaining--;
+		oldest_mid = MIN(oldest_mid, candidate->t.mid);
+		if (candidate->t.mid == message_id)
 			slot = i;
 	}
 	if (slot == XS_SLOTS)
 		return EPROTO;
-	struct xs_call *c = q->slot[slot];
-	if (le16dec(p + 12) != c->cmd)
+	struct xs_call *call = queue->slot[slot];
+	if (le16dec(message + 12) != call->cmd)
 		return EPROTO;
-	uint32_t status = le32dec(p + 8);
-	XD_REPLY(m, c->cmd, id, status);
-	int e = xs_response(&m->session, &c->t, le16dec(p + 14),
-	    status == 0x103, p[16] & 2, le64dec(p + 32));
-	if (e)
-		return e;
-	XD(m, XD_CREDIT, "grant mid=%ju grant=%u balance=%u active=%u",
-	    (uintmax_t)id, (unsigned)le16dec(p + 14),
-	    (unsigned)m->session.credits, q->active);
+	uint32_t status = le32dec(message + 8);
+	XD_REPLY(mount, call->cmd, message_id, status);
+	int error =
+	    xs_response(&mount->session, &call->t, le16dec(message + 14),
+		status == 0x103, message[16] & 2, le64dec(message + 32));
+	if (error)
+		return error;
+	XD(mount, XD_CREDIT, "grant mid=%ju grant=%u balance=%u active=%u",
+	    (uintmax_t)message_id, (unsigned)le16dec(message + 14),
+	    (unsigned)mount->session.credits, queue->active);
 	if (status == 0x103) {
 		atomic_add_int(&pending_count, 1);
 		return 0;
 	}
-	if (id != first)
+	if (message_id != oldest_mid)
 		atomic_add_int(&reordered, 1);
-	if (status == 0xc0000011 && c->cmd == 8 && c->direct) {
+	if (status == 0xc0000011 && call->cmd == 8 && call->direct) {
 		/* EOF is a normal short read after verification and credit
 		 * accounting. Do not parse the SMB error as data. */
-		c->eof = true;
+		call->eof = true;
 		atomic_add_int(&read_eof, 1);
 	} else
-		c->error = nt_error(status);
-	if (!c->error && !c->eof) {
-		if (length > c->capacity)
+		call->error = nt_error(status);
+	if (!call->error && !call->eof) {
+		if (length > call->capacity)
 			return EPROTO;
 		/*
 		 * Clear the source pointer on transfer so only the waiter
@@ -375,31 +407,37 @@ mux_complete(struct xmount *m, uint8_t *p, unsigned length, uint8_t **owner,
 			/* Only the stream path parses a detached READ header.
 			 * The locked RPC path linearises once, in its own
 			 * thread. */
-			if (c->direct)
-				memcpy(c->reply, p + 64, 16);
-			c->payload = *chain;
+			if (call->direct)
+				memcpy(call->reply, message + 64, 16);
+			call->payload = *chain;
 			*chain = NULL;
-		} else if (c->direct && owner) {
-			c->owned = *owner;
-			c->pooled = pooled;
+		} else if ((call->direct || call->capture) && owner) {
+			call->owned = *owner;
+			call->pooled = pooled;
 			*owner = NULL;
-			c->reply = p + 64;
-			atomic_add_int(&handoffs, 1);
-		} else
-			memcpy(c->reply, p + 64, length);
-		c->len = length;
-		if (c->cmd == 8)
-			lane_complete(m, c, p + 64, length);
+			call->reply = message + 64;
+			if (call->direct)
+				atomic_add_int(&handoffs, 1);
+		} else {
+			/* A large standalone RPC must have transferred its
+			 * allocation above. Never overflow the inline area. */
+			if (call->capture && length > sizeof(queue->rpc_reply))
+				return EPROTO;
+			memcpy(call->reply, message + 64, length);
+		}
+		call->len = length;
+		if (call->cmd == 8)
+			lane_complete(mount, call, message + 64, length);
 	}
-	q->slot[slot] = NULL;
-	q->active--;
-	c->complete = true;
-	if (c->waiting) {
+	queue->slot[slot] = NULL;
+	queue->active--;
+	call->complete = true;
+	if (call->waiting) {
 		atomic_add_int(&targeted, 1);
-		wakeup_one(c);
+		wakeup_one(call);
 	}
 	/* Only the serialized sender can be waiting here while active. */
-	cv_signal(&q->event);
+	cv_signal(&queue->event);
 	return 0;
 }
 
@@ -412,66 +450,68 @@ mux_complete(struct xmount *m, uint8_t *p, unsigned length, uint8_t **owner,
 static void
 mux_reader(void *arg)
 {
-	struct xmount *m = arg;
-	struct xs_mux *q = m->mux;
-	uint8_t *scratch = malloc(4096 + 152, M_SMBX, M_WAITOK);
-	mtx_lock(&q->q);
-	while (!q->stop && !q->error) {
-		if (!q->active && !q->watchers) {
-			cv_wait(&q->event, &q->q);
+	struct xmount *mount = arg;
+	struct xs_mux *queue = mount->mux;
+	uint8_t *scratch = malloc(XS_SMALL_FRAME + 152, M_SMBX, M_WAITOK);
+	mtx_lock(&queue->q);
+	while (!queue->stop && !queue->error) {
+		if (!queue->active && !queue->watchers) {
+			cv_wait(&queue->event, &queue->q);
 			continue;
 		}
-		mtx_unlock(&q->q);
+		mtx_unlock(&queue->q);
 		unsigned lengths[XS_PARTS], count = 0;
-		uint8_t *buf = scratch;
+		uint8_t *buffer = scratch;
 		bool pooled = false;
 		struct mbuf *chain = NULL;
 		/* Only an idle timeout before the first byte is harmless.
 		 * Never restart the parser in the middle of a frame. */
-		int e = q->inbox ? 0 : mux_fill(m);
-		if (e == EWOULDBLOCK && !q->inbox) {
-			mtx_lock(&q->q);
-			if (!q->active)
+		int error = queue->inbox ? 0 : mux_fill(mount);
+		if (error == EWOULDBLOCK && !queue->inbox) {
+			mtx_lock(&queue->q);
+			if (!queue->active)
 				continue;
-			mtx_unlock(&q->q);
+			mtx_unlock(&queue->q);
 		}
-		if (!e)
-			e = mux_frame(m, &buf, lengths, &count, &pooled, &chain);
-		mtx_lock(&q->q);
-		uint8_t *p = buf + 56;
-		if (!e && !q->error && count > 1)
-			e = mux_group(q, p, lengths, count);
-		for (unsigned i = 0; !e && !q->error && i < count; i++) {
-			e = mux_complete(m, p, lengths[i] - 64,
-			    count > 1 || buf == scratch ? NULL : &buf, pooled,
-			    &chain);
+		if (!error)
+			error = mux_receive_frame(
+			    mount, &buffer, lengths, &count, &pooled, &chain);
+		mtx_lock(&queue->q);
+		uint8_t *message = buffer + 56;
+		if (!error && !queue->error && count > 1)
+			error = mux_check_group(queue, message, lengths, count);
+		for (unsigned i = 0; !error && !queue->error && i < count;
+		    i++) {
+			error = mux_complete(mount, message, lengths[i] - 64,
+			    count > 1 || buffer == scratch ? NULL : &buffer,
+			    pooled, &chain);
 			if (i + 1 < count)
-				p += lengths[i];
+				message += lengths[i];
 		}
-		if (e)
-			XD(m, XD_ERROR, "reader errno=%d active=%u", e,
-			    q->active);
+		if (error)
+			XD(mount, XD_ERROR, "reader errno=%d active=%u", error,
+			    queue->active);
 		if (chain)
 			m_freem(chain);
-		if (buf && buf != scratch)
-			free(buf, M_SMBX);
-		if (e)
-			mux_fail(q, e);
+		if (buffer && buffer != scratch)
+			free(buffer, M_SMBX);
+		if (error)
+			mux_fail(queue, error);
 	}
 	/* Exactly one reader reports a failed queue, including send errors.
 	 * Never take the mount lock here: a synchronous RPC may own it. */
-	bool notify = q->error && !q->stop;
-	mtx_unlock(&q->q);
+	bool notify = queue->error && !queue->stop;
+	mtx_unlock(&queue->q);
 	if (notify)
-		request_session(m);
+		request_session(mount);
 	free(scratch, M_SMBX);
-	m_freem(q->inbox);
-	q->inbox = NULL;
-	mtx_lock(&q->q);
+	m_freem(queue->inbox);
+	queue->inbox = NULL;
+	mtx_lock(&queue->q);
 	/* The stop waiter may release q as soon as the mutex is dropped. */
-	q->exited = true;
-	cv_broadcast(&q->event);
-	mtx_unlock(&q->q);
+	queue->exited = true;
+	cv_broadcast(&queue->event);
+	mtx_unlock(&queue->q);
 	kthread_exit();
 }
 
@@ -480,51 +520,53 @@ mux_reader(void *arg)
  * exited so the same mount teardown path can unwind it.
  */
 static int
-mux_start(struct xmount *m)
+mux_start(struct xmount *mount)
 {
-	struct xs_mux *q = malloc(sizeof(*q), M_SMBX, M_WAITOK | M_ZERO);
-	m->mux = q;
-	q->sndroom = send_room(m->so);
-	sx_init(&q->txlock, "smbx send");
-	mtx_init(&q->q, "smbx queue", NULL, MTX_DEF);
-	cv_init(&q->event, "smbxrx");
-	int e = kthread_add(mux_reader, m, NULL, NULL, 0, 0, "smbxrx");
-	if (e)
-		q->exited = true;
-	return e;
+	struct xs_mux *queue =
+	    malloc(sizeof(*queue), M_SMBX, M_WAITOK | M_ZERO);
+	mount->mux = queue;
+	queue->sndroom = send_room(mount->so);
+	sx_init(&queue->txlock, "smbx send");
+	mtx_init(&queue->q, "smbx queue", NULL, MTX_DEF);
+	cv_init(&queue->event, "smbxrx");
+	int error = kthread_add(mux_reader, mount, NULL, NULL, 0, 0, "smbxrx");
+	if (error)
+		queue->exited = true;
+	return error;
 }
 
 /* The queue address stays stable for the lifetime of the mount.
  * The caller owns the mount lock and the exclusive session gate. */
 static bool
-mux_failed(struct xs_mux *q)
+mux_failed(struct xs_mux *queue)
 {
-	mtx_lock(&q->q);
-	bool failed = q->error != 0;
+	mtx_lock(&queue->q);
+	bool failed = queue->error != 0;
 	if (failed)
-		while (!q->exited)
-			cv_wait(&q->event, &q->q);
-	mtx_unlock(&q->q);
+		while (!queue->exited)
+			cv_wait(&queue->event, &queue->q);
+	mtx_unlock(&queue->q);
 	return failed;
 }
 
 static int
-mux_restart(struct xmount *m)
+mux_restart(struct xmount *mount)
 {
-	struct xs_mux *q = m->mux;
-	KASSERT(q->exited && !q->active && !q->users && !q->meta,
+	struct xs_mux *queue = mount->mux;
+	KASSERT(
+	    queue->exited && !queue->active && !queue->users && !queue->meta,
 	    ("smbxfs queue still in use"));
-	q->sndroom = send_room(m->so);
-	q->epoch++;
-	q->latency_us = 0;
-	q->error = 0;
-	q->exited = false;
-	int e = kthread_add(mux_reader, m, NULL, NULL, 0, 0, "smbxrx");
-	if (e) {
-		q->error = e;
-		q->exited = true;
+	queue->sndroom = send_room(mount->so);
+	atomic_add_rel_int(&queue->epoch, 1);
+	queue->latency_us = 0;
+	queue->error = 0;
+	queue->exited = false;
+	int error = kthread_add(mux_reader, mount, NULL, NULL, 0, 0, "smbxrx");
+	if (error) {
+		queue->error = error;
+		queue->exited = true;
 	}
-	return e;
+	return error;
 }
 
 /*
@@ -533,21 +575,21 @@ mux_restart(struct xmount *m)
  * the socket reference.
  */
 static void
-mux_stop(struct xs_mux *q)
+mux_stop(struct xs_mux *queue)
 {
-	mtx_lock(&q->q);
-	q->stop = true;
-	cv_broadcast(&q->event);
-	while (!q->exited)
-		cv_wait(&q->event, &q->q);
-	mtx_unlock(&q->q);
+	mtx_lock(&queue->q);
+	queue->stop = true;
+	cv_broadcast(&queue->event);
+	while (!queue->exited)
+		cv_wait(&queue->event, &queue->q);
+	mtx_unlock(&queue->q);
 	for (unsigned i = 0; i < 2; i++)
-		if (q->spare[i])
-			free(q->spare[i], M_SMBX);
-	cv_destroy(&q->event);
-	mtx_destroy(&q->q);
-	sx_destroy(&q->txlock);
-	free(q, M_SMBX);
+		if (queue->spare[i])
+			free(queue->spare[i], M_SMBX);
+	cv_destroy(&queue->event);
+	mtx_destroy(&queue->q);
+	sx_destroy(&queue->txlock);
+	free(queue, M_SMBX);
 }
 
 /*
@@ -557,99 +599,102 @@ mux_stop(struct xs_mux *q)
  * after publication terminate the queue.
  */
 static int
-mux_send(struct xmount *m, struct xs_call *c, uint8_t *body, unsigned len)
+mux_send(struct xmount *mount, struct xs_call *call, uint8_t *body,
+    unsigned body_size)
 {
-	struct xs_mux *q = m->mux;
-	unsigned tr = m->session.seal ? 52 : 0;
-	uint8_t *p = body - 64, *frame = p - tr - 4;
-	int e = 0;
-	if (!sx_try_xlock(&q->txlock)) {
+	struct xs_mux *queue = mount->mux;
+	unsigned transform_size = mount->session.seal ? 52 : 0;
+	uint8_t *header = body - 64, *frame = header - transform_size - 4;
+	int error = 0;
+	if (!sx_try_xlock(&queue->txlock)) {
 		atomic_add_int(&tx_busy, 1);
-		sx_xlock(&q->txlock);
+		sx_xlock(&queue->txlock);
 	}
-	mtx_lock(&q->q);
+	mtx_lock(&queue->q);
 	/*
 	 * Only outstanding calls can return more credits. If the balance is
 	 * zero with no active calls, waiting here would never make progress.
 	 */
-	while (!q->error && q->active &&
-	    (!m->session.credits || q->active >= atomic_load_acq_int(&depth))) {
-		XD(m, XD_CREDIT, "wait balance=%u active=%u",
-		    (unsigned)m->session.credits, q->active);
-		cv_wait(&q->event, &q->q);
+	while (!queue->error && queue->active &&
+	    (!mount->session.credits ||
+		queue->active >= atomic_load_acq_int(&depth))) {
+		XD(mount, XD_CREDIT, "wait balance=%u active=%u",
+		    (unsigned)mount->session.credits, queue->active);
+		cv_wait(&queue->event, &queue->q);
 	}
-	if (q->error || !m->session.credits || m->nonce == UINT64_MAX) {
-		e = q->error ? q->error : ENOTCONN;
+	if (queue->error || !mount->session.credits ||
+	    mount->nonce == UINT64_MAX) {
+		error = queue->error ? queue->error : ENOTCONN;
 		goto out;
 	}
-	unsigned cost = xs_cost(c->t.size);
+	unsigned charge = xs_cost(call->t.size);
 	/*
 	 * Another caller may have consumed credits since stream_io chose its
 	 * block size. Shorten both the wire request and any attached mbufs. The
 	 * caller advances its submission cursor by the revised size.
 	 */
-	if (cost > m->session.credits) {
-		cost = m->session.credits;
-		if (c->payload)
-			m_adj(c->payload, -(int)(c->t.size - cost * X_CHUNK));
-		c->t.size = cost * X_CHUNK;
-		le32enc(body + 4, c->t.size);
-		if (c->cmd == 9)
-			len = 48 + c->t.size;
+	if (charge > mount->session.credits) {
+		charge = mount->session.credits;
+		if (call->payload)
+			m_adj(call->payload,
+			    -(int)(call->t.size - charge * X_CHUNK));
+		call->t.size = charge * X_CHUNK;
+		le32enc(body + 4, call->t.size);
+		if (call->cmd == 9)
+			body_size = 48 + call->t.size;
 		atomic_add_int(&throttled, 1);
 	}
-	e = xs_reserve(&m->session, cost, &c->t);
-	if (e)
+	error = xs_reserve(&mount->session, charge, &call->t);
+	if (error)
 		goto out;
-	if (cost > 1)
+	if (charge > 1)
 		atomic_add_int(&multi_requests, 1);
 	unsigned i = 0;
-	while (i < XS_SLOTS && q->slot[i])
+	while (i < XS_SLOTS && queue->slot[i])
 		i++;
 	KASSERT(i < XS_SLOTS, ("smbx queue full"));
-	if (c->cmd == 8)
-		c->sent_at = sbinuptime();
-	q->slot[i] = c;
-	record_peak(&peak, ++q->active);
-	unsigned goal = m->session.multi ? 128 : XS_GOAL;
-	unsigned want =
-	    m->session.credits < goal ? goal - m->session.credits : 1;
-	XD(m, XD_RPC, "dispatch cmd=%u mid=%ju bytes=%u", (unsigned)c->cmd,
-	    (uintmax_t)c->t.mid, len);
-	XD(m, XD_CREDIT, "reserve mid=%ju cost=%u want=%u balance=%u active=%u",
-	    (uintmax_t)c->t.mid, cost, want, (unsigned)m->session.credits,
-	    q->active);
-	if (q->active == 1)
-		cv_signal(&q->event);
-	mtx_unlock(&q->q);
+	if (call->cmd == 8)
+		call->sent_at = sbinuptime();
+	queue->slot[i] = call;
+	record_peak(&peak, ++queue->active);
+	unsigned credit_target = mount->session.multi ? 128 : XS_GOAL;
+	unsigned requested = mount->session.credits < credit_target ?
+	    credit_target - mount->session.credits :
+	    1;
+	XD(mount, XD_RPC, "dispatch cmd=%u mid=%ju bytes=%u",
+	    (unsigned)call->cmd, (uintmax_t)call->t.mid, body_size);
+	XD(mount, XD_CREDIT,
+	    "reserve mid=%ju cost=%u want=%u balance=%u active=%u",
+	    (uintmax_t)call->t.mid, charge, requested,
+	    (unsigned)mount->session.credits, queue->active);
+	if (queue->active == 1)
+		cv_signal(&queue->event);
+	mtx_unlock(&queue->q);
 
-	memset(p, 0, 64);
-	memcpy(p, "\xfeSMB", 4);
-	le16enc(p + 4, 64);
-	le16enc(p + 6, m->session.multi ? cost : 0);
-	le16enc(p + 12, c->cmd);
-	le16enc(p + 14, want);
-	le32enc(p + 16, tr ? 0 : 8);
-	le64enc(p + 24, c->t.mid);
-	le32enc(p + 32, 0xfeff);
-	le32enc(p + 36, m->tree);
-	le64enc(p + 40, m->session.sid);
-	if (c->payload)
-		e = send_payload(m, c, p);
-	else if (!(e = protect(m, p, len + 64, true))) {
-		be32enc(frame, tr + 64 + len);
-		e = transfer(m, frame, tr + 68 + len, UIO_WRITE);
+	smb2_request_header(
+	    mount, header, call->cmd, charge, requested, call->t.mid);
+	if (call->payload)
+		error = send_write_chain(mount, call, header);
+	else if (!(error = protect(mount, header, body_size + 64, true))) {
+		be32enc(frame, transform_size + 64 + body_size);
+		error = transfer(
+		    mount, frame, transform_size + 68 + body_size, UIO_WRITE);
 	}
-	mtx_lock(&q->q);
-	if (e)
-		mux_fail(q, e);
+	/* On success the ticket is already published. No queue state
+	 * remains to update until the caller collects the response. */
+	if (!error) {
+		sx_xunlock(&queue->txlock);
+		return 0;
+	}
+	mtx_lock(&queue->q);
+	mux_fail(queue, error);
 out:
-	if (e)
-		XD(m, XD_ERROR, "send errno=%d balance=%u active=%u", e,
-		    (unsigned)m->session.credits, q->active);
-	mtx_unlock(&q->q);
-	sx_xunlock(&q->txlock);
-	return e;
+	if (error)
+		XD(mount, XD_ERROR, "send errno=%d balance=%u active=%u", error,
+		    (unsigned)mount->session.credits, queue->active);
+	mtx_unlock(&queue->q);
+	sx_xunlock(&queue->txlock);
+	return error;
 }
 
 /*
@@ -658,20 +703,21 @@ out:
  * consume the reply and recycle the ticket.
  */
 static int
-mux_wait(struct xs_mux *q, struct xs_call *c)
+mux_wait(struct xs_mux *queue, struct xs_call *call)
 {
-	mtx_lock(&q->q);
-	unsigned before = curthread->td_ru.ru_nvcsw;
-	/* Stable wait channel until completion, including transport failure.
-	 * All transitions and wakeups are serialized by the queue mutex. */
-	while (!c->complete) {
-		c->waiting = true;
-		msleep(c, &q->q, 0, "smbreply", 0);
-		c->waiting = false;
+	mtx_lock(&queue->q);
+	/* A pipelined reply can already be ready. Only sample context
+	 * switches and touch the global counter when a wait is needed. */
+	if (!call->complete) {
+		unsigned before = curthread->td_ru.ru_nvcsw;
+		call->waiting = true;
+		while (!call->complete)
+			msleep(call, &queue->q, 0, "smbreply", 0);
+		call->waiting = false;
+		atomic_add_int(&wait_switches,
+		    (unsigned)curthread->td_ru.ru_nvcsw - before);
 	}
-	atomic_add_int(
-	    &wait_switches, (unsigned)curthread->td_ru.ru_nvcsw - before);
-	int e = c->error;
-	mtx_unlock(&q->q);
-	return e;
+	int error = call->error;
+	mtx_unlock(&queue->q);
+	return error;
 }

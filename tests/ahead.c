@@ -30,7 +30,8 @@ verify(int fd, size_t off, size_t count)
 	if (got < 0)
 		err(1, "pread");
 	if ((size_t)got != n || (n && memcmp(expected + off, block, n)))
-		errx(1, "mismatch at %zu, expected %zu, received %zd", off, n, got);
+		errx(1, "mismatch at %zu, expected %zu, received %zd", off, n,
+		    got);
 }
 
 int
@@ -41,7 +42,9 @@ main(int argc, char **argv)
 	for (size_t i = 0; i < sizeof(expected); i++)
 		expected[i] = (i * 13 + (i >> 8) * 7 + (i >> 16)) & 255;
 	int fd = open(argv[2], O_CREAT | O_EXCL | O_WRONLY, 0600);
-	if (fd < 0 || write(fd, expected, sizeof(expected)) != (ssize_t)sizeof(expected) ||
+	if (fd < 0 ||
+	    write(fd, expected, sizeof(expected)) !=
+		(ssize_t)sizeof(expected) ||
 	    fsync(fd) || close(fd))
 		err(1, "create scratch file");
 
@@ -74,12 +77,26 @@ main(int argc, char **argv)
 	verify(fd, 0, 65536);
 	int writer = open(argv[2], O_WRONLY);
 	memset(expected + 65536, 0xf3, 65536);
-	if (writer < 0 || pwrite(writer, expected + 65536, 65536, 65536) != 65536 ||
+	if (writer < 0 ||
+	    pwrite(writer, expected + 65536, 65536, 65536) != 65536 ||
 	    fsync(writer) || close(writer))
 		err(1, "remote overwrite");
 	verify(fd, 65536, 65536);
+	if (close(fd))
+		err(1, "close after overwrite");
+	puts("PASS remote overwrite");
+
+	/* A shorter file must not expose bytes queued before a truncate. */
+	fd = open_reader(argv[1]);
+	verify(fd, 0, 65536);
+	writer = open(argv[2], O_WRONLY);
+	if (writer < 0 || ftruncate(writer, 65536) || fsync(writer) ||
+	    close(writer))
+		err(1, "remote truncate");
+	if (pread(fd, block, 65536, 65536) != 0)
+		errx(1, "prefetched data survived truncate");
 	if (close(fd) || unlink(argv[2]))
 		err(1, "cleanup");
-	puts("PASS remote overwrite");
+	puts("PASS remote truncate");
 	return 0;
 }

@@ -3,93 +3,95 @@
  * a file handle. SMB2/3 query the root of this tree with attribute access.
  */
 static int
-space_query(struct xmount *m, struct statfs *sb)
+space_query(struct xmount *mount, struct statfs *stats)
 {
-	uint8_t *b = m->body;
-	unsigned len, off;
+	uint8_t *body = mount->body;
+	unsigned reply_bytes, offset;
 	bool full = false;
-	int e;
+	int error;
 
-	if (!m->dialect) {
-		trans2(b, 3, 2, 0, 64); /* TRANS2_QUERY_FS_INFORMATION */
-		le16enc(b + 36, 0x103); /* SMB_QUERY_FS_SIZE_INFO */
-		e = rpc(m, 0x32, 38, &len);
-		if (e)
-			return e;
-		if (len < 23 || b[0] < 10 || le16dec(b + 15) < 55 ||
-		    le16dec(b + 17) || le16dec(b + 13) != 24 ||
-		    le16dec(b + 3) != 24)
+	if (!mount->dialect) {
+		trans2(body, 3, 2, 0, 64); /* TRANS2_QUERY_FS_INFORMATION */
+		le16enc(body + 36, 0x103); /* SMB_QUERY_FS_SIZE_INFO */
+		error = rpc(mount, 0x32, 38, &reply_bytes);
+		if (error)
+			return error;
+		if (reply_bytes < 23 || body[0] < 10 ||
+		    le16dec(body + 15) < 55 || le16dec(body + 17) ||
+		    le16dec(body + 13) != 24 || le16dec(body + 3) != 24)
 			return EPROTO;
-		off = le16dec(b + 15) - 32;
+		offset = le16dec(body + 15) - 32;
 	} else {
 		struct xhandle root;
-		int n = x_open(b, 0, "", 0x80, 1);
-		e = rpc(m, 5, n, &len);
-		if (e || (e = x_opened(b, len, 0, &root)))
-			return e;
+		int request_bytes = x_open(body, 0, "", 0x80, 1);
+		error = rpc(mount, 5, request_bytes, &reply_bytes);
+		if (error || (error = x_opened(body, reply_bytes, 0, &root)))
+			return error;
 		/* Prefer quota-aware full size. Older servers may only
 		 * implement FileFsSizeInformation. */
 		for (int pass = 0; pass < 2; pass++) {
 			full = pass == 0;
-			memset(b, 0, 41);
-			le16enc(b, 41);
-			b[2] = 2;
-			b[3] = full ? 7 : 3;
-			le32enc(b + 4, full ? 32 : 24);
-			memcpy(b + 24, root.id, 16);
-			e = rpc(m, 16, 41, &len);
-			if (!e || m->dead)
+			memset(body, 0, 41);
+			le16enc(body, 41);
+			body[2] = 2;
+			body[3] = full ? 7 : 3;
+			le32enc(body + 4, full ? 32 : 24);
+			memcpy(body + 24, root.id, 16);
+			error = rpc(mount, 16, 41, &reply_bytes);
+			if (!error || mount->dead)
 				break;
 		}
 		uint8_t result[32];
-		unsigned want = full ? 32 : 24;
-		if (!e && (len < 8 + want || le16dec(b) != 9 ||
-		    le16dec(b + 2) != 72 || le32dec(b + 4) != want))
-			e = EPROTO;
-		if (!e)
-			memcpy(result, b + 8, want);
-		int close_error = remote_close(m, &root);
-		if (e || close_error)
-			return e ? e : close_error;
-		memcpy(b, result, want);
-		len = want;
-		off = 0;
+		unsigned expected = full ? 32 : 24;
+		if (!error &&
+		    (reply_bytes < 8 + expected || le16dec(body) != 9 ||
+			le16dec(body + 2) != 72 ||
+			le32dec(body + 4) != expected))
+			error = EPROTO;
+		if (!error)
+			memcpy(result, body + 8, expected);
+		int close_error = remote_close(mount, &root);
+		if (error || close_error)
+			return error ? error : close_error;
+		memcpy(body, result, expected);
+		reply_bytes = expected;
+		offset = 0;
 	}
-	if (off > len || len - off < (full ? 32U : 24U))
+	if (offset > reply_bytes || reply_bytes - offset < (full ? 32U : 24U))
 		return EPROTO;
-	b += off;
-	uint64_t total = le64dec(b);
-	uint64_t avail = le64dec(b + 8);
-	uint64_t free_units = full ? le64dec(b + 16) : avail;
-	b += full ? 24 : 16;
-	uint64_t unit = (uint64_t)le32dec(b) * le32dec(b + 4);
+	body += offset;
+	uint64_t total = le64dec(body);
+	uint64_t avail = le64dec(body + 8);
+	uint64_t free_units = full ? le64dec(body + 16) : avail;
+	body += full ? 24 : 16;
+	uint64_t unit = (uint64_t)le32dec(body) * le32dec(body + 4);
 	if (!unit || unit > INT32_MAX || total > INT64_MAX / unit ||
 	    avail > total || free_units > INT64_MAX)
 		return EOVERFLOW;
 	/* A quota can make physical free space exceed the visible volume. */
-	sb->f_bsize = unit;
-	sb->f_blocks = total;
-	sb->f_bfree = MIN(total, free_units);
-	sb->f_bavail = MIN(sb->f_bfree, avail);
+	stats->f_bsize = unit;
+	stats->f_blocks = total;
+	stats->f_bfree = MIN(total, free_units);
+	stats->f_bavail = MIN(stats->f_bfree, avail);
 	return 0;
 }
 
 static int
-x_statfs(struct mount *mp, struct statfs *sb)
+x_statfs(struct mount *mp, struct statfs *stats)
 {
-	struct xmount *m = mp->mnt_data;
-	sb->f_iosize = X_CHUNK;
-	sb->f_files = sb->f_ffree = 0;
-	sx_xlock(&m->lock);
-	int e = space_query(m, sb);
+	struct xmount *mount = mp->mnt_data;
+	stats->f_iosize = X_CHUNK;
+	stats->f_files = stats->f_ffree = 0;
+	sx_xlock(&mount->lock);
+	int error = space_query(mount, stats);
 	/* A share can allow data I/O but deny volume queries. Do not
 	 * reject that mount. Later explicit queries report the real error. */
-	if (e && !m->space_initialized) {
-		sb->f_bsize = 4096;
-		sb->f_blocks = sb->f_bfree = sb->f_bavail = 0;
-		e = 0;
+	if (error && !mount->space_initialized) {
+		stats->f_bsize = 4096;
+		stats->f_blocks = stats->f_bfree = stats->f_bavail = 0;
+		error = 0;
 	}
-	m->space_initialized = true;
-	sx_xunlock(&m->lock);
-	return e;
+	mount->space_initialized = true;
+	sx_xunlock(&mount->lock);
+	return error;
 }

@@ -36,26 +36,26 @@ xs_cost(unsigned payload)
  * changing either counter.
  */
 static inline int
-xs_reserve(struct xs_session *s, unsigned cost, struct ticket *t)
+xs_reserve(struct xs_session *session, unsigned cost, struct ticket *ticket)
 {
-	if (!cost || (cost > 1 && !s->multi))
+	if (!cost || (cost > 1 && !session->multi))
 		return EINVAL;
-	if (cost > s->credits)
+	if (cost > session->credits)
 		return EAGAIN;
-	if (s->mid > UINT64_MAX - cost)
+	if (session->mid > UINT64_MAX - cost)
 		return EOVERFLOW;
-	t->mid = s->mid;
-	s->mid += cost;
-	s->credits -= cost;
+	ticket->mid = session->mid;
+	session->mid += cost;
+	session->credits -= cost;
 	return 0;
 }
 
 /* Match exactly one live request. A secondary ID within a charge is invalid. */
 static inline int
-xs_match(struct ticket *jobs, unsigned count, uint64_t mid)
+xs_match(struct ticket *jobs, unsigned count, uint64_t message_id)
 {
 	for (unsigned i = 0; i < count; i++)
-		if (!jobs[i].done && jobs[i].mid == mid)
+		if (!jobs[i].done && jobs[i].mid == message_id)
 			return (int)i;
 	return -1;
 }
@@ -67,25 +67,25 @@ xs_match(struct ticket *jobs, unsigned count, uint64_t mid)
  * or arithmetic overflow.
  */
 static inline int
-xs_response(struct xs_session *s, struct ticket *t, unsigned grant, int pending,
-    int async, uint64_t async_id)
+xs_response(struct xs_session *session, struct ticket *ticket, unsigned grant,
+    int pending, int async, uint64_t async_id)
 {
-	if (t->done || (pending && (!async || t->pending)))
+	if (ticket->done || (pending && (!async || ticket->pending)))
 		return EPROTO;
 	if (pending) {
-		t->pending = 1;
-		t->async_id = async_id;
-		t->grant = grant;
+		ticket->pending = 1;
+		ticket->async_id = async_id;
+		ticket->grant = grant;
 		return 0;
 	}
-	if (t->pending) {
-		if (!async || async_id != t->async_id)
+	if (ticket->pending) {
+		if (!async || async_id != ticket->async_id)
 			return EPROTO;
-		grant = t->grant;
+		grant = ticket->grant;
 	}
-	if (grant > UINT32_MAX - s->credits)
+	if (grant > UINT32_MAX - session->credits)
 		return EOVERFLOW;
-	s->credits += grant;
-	t->done = 1;
+	session->credits += grant;
+	ticket->done = 1;
 	return 0;
 }

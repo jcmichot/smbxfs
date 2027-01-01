@@ -16,7 +16,7 @@ UNIT_TESTS=	tests/portable tests/credit tests/compound tests/ntlm_time tests/dia
 VM_TESTS=	tests/roundtrip tests/ops tests/locks tests/multilock tests/endlock \
 		tests/lockrate tests/lockcut tests/cache tests/bench \
 		tests/rate tests/edges tests/many tests/shared tests/cycle \
-		tests/refresh tests/four tests/recovery tests/projection tests/muxfault \
+		tests/directory_io tests/refresh tests/four tests/recovery tests/projection tests/muxfault \
 		tests/poolbench tests/readpool tests/stripe tests/ahead
 
 .PHONY: all module helper check tests clean
@@ -69,6 +69,14 @@ ${prog}: ${prog}.c
 	    -o $@ ${prog}.c ${LDFLAGS}
 .endfor
 
+# "make tests/format_bench" exercises the terminal renderer only.
+tests/format_bench: tests/format_bench.c tools/table.inc
+	${CC} ${CPPFLAGS} ${CFLAGS} ${WARNINGS} -Itools -o $@ tests/format_bench.c ${LDFLAGS}
+
+# Keep the wire codec in a separate translation unit, as in the actual tools.
+tests/encode_bench: tests/encode_bench.c kmod/wire.c kmod/x.h
+	${CC} ${CPPFLAGS} ${CFLAGS} ${WARNINGS} -Ikmod -o $@ tests/encode_bench.c kmod/wire.c ${LDFLAGS}
+
 # Optional application test against the public SQLite development package.
 # The kernel module and mount helper have no SQLite dependency.
 SQLITE_PREFIX?= /usr/local
@@ -78,7 +86,7 @@ tests/sqltest: tests/sqltest.c
 
 clean:
 	${MAKE} -C kmod clean
-	rm -f tools/smbxutil tools/mount_smbxfs tests/sqltest ${UNIT_TESTS} ${VM_TESTS}
+	rm -f tools/smbxutil tools/mount_smbxfs tests/sqltest tests/format_bench tests/encode_bench ${UNIT_TESTS} ${VM_TESTS}
 
 # Keep the optional mount wrapper out of the default command search path.
 PREFIX?=	/usr/local

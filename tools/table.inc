@@ -1,81 +1,107 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Keep display rows until the final server has replied. The input values
- * have already passed safe(), so only our separators can contain tabs.
+ * have already passed printable_text(), so only our separators contain tabs.
  */
+#include <langinfo.h>
 #include <locale.h>
 #include <stdarg.h>
 #include <wchar.h>
 
+enum { MAX_PADDED_COLUMNS = 16, MAX_TABLE_BYTES = 64 * 1024 * 1024 };
+
 struct display_row {
 	struct display_row *next;
-	char *text;
+	char *text, *end;
+	/* The unpadded last column needs no width measurement. */
+	unsigned column_width[];
 };
 
 static struct display_row *first_row, **next_row = &first_row;
-static size_t widths[16], buffered;
+static size_t widths[MAX_PADDED_COLUMNS], buffered;
 static int tsv;
 
-/* Measure terminal cells, including wide and combining characters. */
+/* Measure terminal cells, including wide and combining characters.
+ * In UTF-8, consecutive printable ASCII bytes each occupy one cell.
+ * Leave other locales and malformed sequences to the multibyte decoder. */
 static size_t
-cells(const char *s)
+cells(const char *text)
 {
 	mbstate_t state = { 0 };
-	size_t left = strlen(s), width = 0;
-	while (left) {
-		wchar_t c;
-		size_t n = mbrtowc(&c, s, left, &state);
-		if (n == (size_t)-1 || n == (size_t)-2 || !n) {
+	size_t remaining = strlen(text), width = 0;
+	int utf8 = !strcmp(nl_langinfo(CODESET), "UTF-8");
+	while (remaining) {
+		if (utf8) {
+			while (*text >= ' ' && *text <= '~') {
+				width++;
+				text++;
+				remaining--;
+			}
+			if (!remaining)
+				break;
+		}
+		wchar_t character;
+		size_t bytes = mbrtowc(&character, text, remaining, &state);
+		if (bytes == (size_t)-1 || bytes == (size_t)-2 || !bytes) {
 			memset(&state, 0, sizeof(state));
 			width++;
-			n = 1;
+			bytes = 1;
 		} else {
-			int w = wcwidth(c);
-			width += w < 0 ? 1 : w;
+			int span = wcwidth(character);
+			width += span < 0 ? 1 : span;
 		}
-		s += n;
-		left -= n;
+		text += bytes;
+		remaining -= bytes;
 	}
 	return width;
 }
 
 static void
-table_add(const char *fmt, ...)
+table_add(const char *format, ...)
 {
-	va_list ap;
+	va_list arguments;
 	char *line;
-	va_start(ap, fmt);
-	int n = vasprintf(&line, fmt, ap);
-	va_end(ap);
-	if (n < 0)
+	va_start(arguments, format);
+	int length = vasprintf(&line, format, arguments);
+	va_end(arguments);
+	if (length < 0)
 		err(1, "vasprintf");
 	if (tsv) {
 		puts(line);
 		free(line);
 		return;
 	}
-	/* Bound memory even for a very large remote directory service. */
-	buffered += sizeof(struct display_row) + (size_t)n + 1;
-	if (buffered > 64u * 1024 * 1024)
+
+	/* Split fields once in place. Keep their widths beside the row so
+	 * printing never needs to decode the same multibyte text twice. */
+	unsigned measured[MAX_PADDED_COLUMNS];
+	unsigned columns = 0;
+	char *start = line;
+	char *separator;
+	while ((separator = strchr(start, '\t')) != NULL) {
+		if (columns >= MAX_PADDED_COLUMNS)
+			errx(1, "too many columns");
+		*separator = '\0';
+		measured[columns] = cells(start);
+		if (measured[columns] > widths[columns])
+			widths[columns] = measured[columns];
+		columns++;
+		start = separator + 1;
+	}
+
+	size_t width_bytes = columns * sizeof(measured[0]);
+	size_t row_bytes = sizeof(struct display_row) + width_bytes;
+	buffered += row_bytes + (size_t)length + 1;
+	if (buffered > MAX_TABLE_BYTES)
 		errx(1, "display exceeds 64 MiB; select fewer servers");
-	struct display_row *row = calloc(1, sizeof(*row));
+	struct display_row *row = malloc(row_bytes);
 	if (!row)
-		err(1, "calloc");
+		err(1, "malloc");
+	row->next = NULL;
 	row->text = line;
+	row->end = line + length;
+	memcpy(row->column_width, measured, width_bytes);
 	*next_row = row;
 	next_row = &row->next;
-	for (unsigned i = 0;; i++) {
-		char *end = strchr(line, '\t');
-		if (!end)
-			break;
-		if (i >= sizeof(widths) / sizeof(widths[0]))
-			errx(1, "too many columns");
-		*end = 0;
-		size_t w = cells(line);
-		if (w > widths[i])
-			widths[i] = w;
-		*end = '\t';
-		line = end + 1;
-	}
 }
 
 static void
@@ -83,14 +109,21 @@ table_print(void)
 {
 	while (first_row) {
 		struct display_row *row = first_row;
-		char *line = row->text, *field;
-		unsigned i = 0;
-		while ((field = strsep(&line, "\t")) != NULL) {
+		char *field = row->text;
+		unsigned column = 0;
+		for (;;) {
 			fputs(field, stdout);
-			if (line && *line)
+			field += strlen(field) + 1;
+			if (field > row->end)
+				break;
+			/* Avoid trailing whitespace for an empty comment. */
+			if (field < row->end)
 				printf("%*s",
-				    (int)(widths[i] - cells(field)) + 2, "");
-			i++;
+				    (int)(widths[column] -
+					row->column_width[column]) +
+					2,
+				    "");
+			column++;
 		}
 		putchar('\n');
 		first_row = row->next;

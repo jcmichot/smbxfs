@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause
-# Run from the source root. Compile the actual lock_open implementation
+# Run from the source root. Compile the actual open_lock_handle implementation
 # against a deterministic CREATE responder, without kernel dependencies.
 set -eu
 dir=$(mktemp -d)
@@ -81,17 +81,17 @@ main(void)
         m.local.prefer_persistent = true;
         grant = i;
         calls = 0;
-        assert(!lock_open(&m, &l, false));
+        assert(!open_lock_handle(&m, &l, false));
         assert(l.durable && l.persistent == grant);
         bool flag = false;
         assert(!durable_reply(m.body, 119, true, &flag));
         if (grant) {
             m.ca = false;
-            assert(lock_open(&m, &l, true) == ESTALE && calls == 1);
+            assert(open_lock_handle(&m, &l, true) == ESTALE && calls == 1);
             m.ca = true;
         }
         m.generation++;
-        assert(!lock_open(&m, &l, true) && l.generation == 1);
+        assert(!open_lock_handle(&m, &l, true) && l.generation == 1);
     }
     assert(v2_grants == 2 && persistent_grants == 1 && persistent_resumes == 1);
     puts("PASS simulated DH2Q/DH2C grant, downgrade, bounds and CA loss");

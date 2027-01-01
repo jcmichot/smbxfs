@@ -6,60 +6,64 @@
 #include "discovery.h"
 
 static int
-pipe_call(struct xmount *m, struct xhandle *h, const uint8_t *request,
-    unsigned size, uint8_t *out, unsigned *used)
+pipe_call(struct xmount *mount, struct xhandle *pipe_handle,
+    const uint8_t *request, unsigned size, uint8_t *out, unsigned *used)
 {
-	uint8_t *b = m->body;
-	bool old = !m->dialect;
+	uint8_t *body = mount->body;
+	bool legacy = !mount->dialect;
 	unsigned len, start;
-	int n = x_io(b, old, h, 1, 0, size);
-	if (n < 0)
-		return -n;
+	int request_bytes = x_io(body, legacy, pipe_handle, 1, 0, size);
+	if (request_bytes < 0)
+		return -request_bytes;
 	/* Named pipes do not support disk write-through. */
-	if (old)
-		le16enc(b + 15, 8);
+	if (legacy)
+		le16enc(body + 15, 8);
 	else
-		le32enc(b + 44, 0);
-	memcpy(b + n, request, size);
-	int e = rpc(m, old ? 0x2f : 9, n + size, &len);
-	if (e)
-		return e;
-	if (x_done(b, len, old, 1, size, &start) != (int)size)
+		le32enc(body + 44, 0);
+	memcpy(body + request_bytes, request, size);
+	int error = rpc(mount, legacy ? 0x2f : 9, request_bytes + size, &len);
+	if (error)
+		return error;
+	if (x_done(body, len, legacy, 1, size, &start) != (int)size)
 		return EIO;
 
 	*used = 0;
 	for (unsigned part = 0; part < 128; part++) {
-		n = x_io(b, old, h, 0, 0, 8192);
-		e = rpc(m, old ? 0x2e : 8, n, &len);
-		if (e)
-			return e;
-		n = x_done(b, len, old, 0, 8192, &start);
-		if (n < 16)
+		request_bytes = x_io(body, legacy, pipe_handle, 0, 0, 8192);
+		error = rpc(mount, legacy ? 0x2e : 8, request_bytes, &len);
+		if (error)
+			return error;
+		request_bytes = x_done(body, len, legacy, 0, 8192, &start);
+		if (request_bytes < 16)
 			return EPROTO;
-		const uint8_t *p = b + start;
-		if (p[0] != 5 || p[4] != 16 || le16dec(p + 8) != n ||
-		    le16dec(p + 10) || le32dec(p + 12) != request[12] ||
-		    !!(p[3] & 1) != (part == 0))
+		const uint8_t *fragment = body + start;
+		if (fragment[0] != 5 || fragment[4] != 16 ||
+		    le16dec(fragment + 8) != request_bytes ||
+		    le16dec(fragment + 10) ||
+		    le32dec(fragment + 12) != request[12] ||
+		    !!(fragment[3] & 1) != (part == 0))
 			return EPROTO;
 		if (request[2] == 11) {
 			/* Bind ACK has a variable, four-byte aligned address.
 			 */
-			if (p[2] != 12 || n < 26)
+			if (fragment[2] != 12 || request_bytes < 26)
 				return EPROTO;
-			unsigned pos = roundup2(26u + le16dec(p + 24), 4);
-			if (pos + 28 > (unsigned)n || p[pos] != 1 ||
-			    le16dec(p + pos + 4) ||
-			    memcmp(p + pos + 8, request + 52, 20))
+			unsigned pos =
+			    roundup2(26u + le16dec(fragment + 24), 4);
+			if (pos + 28 > (unsigned)request_bytes ||
+			    fragment[pos] != 1 || le16dec(fragment + pos + 4) ||
+			    memcmp(fragment + pos + 8, request + 52, 20))
 				return EPROTONOSUPPORT;
 			return 0;
 		}
-		if (p[2] != 2 || n < 24 || le16dec(p + 20))
+		if (fragment[2] != 2 || request_bytes < 24 ||
+		    le16dec(fragment + 20))
 			return EPROTO;
-		if ((unsigned)n - 24 > XS_PAGE - *used)
+		if ((unsigned)request_bytes - 24 > XS_PAGE - *used)
 			return EOVERFLOW;
-		memcpy(out + *used, p + 24, n - 24);
-		*used += n - 24;
-		if (p[3] & 2)
+		memcpy(out + *used, fragment + 24, request_bytes - 24);
+		*used += request_bytes - 24;
+		if (fragment[3] & 2)
 			return 0;
 	}
 	return EOVERFLOW;
@@ -71,45 +75,46 @@ pipe_call(struct xmount *m, struct xhandle *h, const uint8_t *request,
  * Request one complete reply within the negotiated receive limit.
  */
 static int
-rap_enum(struct xmount *m, struct xs_result *r, unsigned *used)
+enumerate_rap(struct xmount *mount, struct xs_result *result, unsigned *used)
 {
 	static const char params[] = "\0\0WrLeh\0B13BWz";
 	unsigned len;
-	uint8_t *b = m->body;
-	if (m->dialect || m->session.limit < 512)
+	uint8_t *body = mount->body;
+	if (mount->dialect || mount->session.limit < 512)
 		return EPROTONOSUPPORT;
-	xs_begin(&m->diag, "RAP");
-	unsigned cap = MIN(0xff00u, m->session.limit - 128);
-	memset(b, 0, 96);
-	b[0] = 14;
-	le16enc(b + 1, sizeof(params) + 4);
-	le16enc(b + 5, 8);
-	le16enc(b + 7, cap);
-	le16enc(b + 19, sizeof(params) + 4);
-	int n = x_utf16(b + 32, (const unsigned char *)"\\PIPE\\LANMAN");
-	if (n < 0)
-		return -n;
-	unsigned pos = roundup2(32u + n + 2, 4);
-	le16enc(b + 21, 32 + pos);
-	memcpy(b + pos, params, sizeof(params));
+	xs_begin(&mount->diag, "RAP");
+	unsigned cap = MIN(0xff00u, mount->session.limit - 128);
+	memset(body, 0, 96);
+	body[0] = 14;
+	le16enc(body + 1, sizeof(params) + 4);
+	le16enc(body + 5, 8);
+	le16enc(body + 7, cap);
+	le16enc(body + 19, sizeof(params) + 4);
+	int request_bytes =
+	    x_utf16(body + 32, (const unsigned char *)"\\PIPE\\LANMAN");
+	if (request_bytes < 0)
+		return -request_bytes;
+	unsigned pos = roundup2(32u + request_bytes + 2, 4);
+	le16enc(body + 21, 32 + pos);
+	memcpy(body + pos, params, sizeof(params));
 	pos += sizeof(params);
-	le16enc(b + pos, 1);
-	le16enc(b + pos + 2, cap);
-	le16enc(b + 29, pos + 4 - 31);
-	int e = rpc(m, 0x25, pos + 4, &len);
-	if (e)
-		return e;
-	if (len > sizeof(r->data))
+	le16enc(body + pos, 1);
+	le16enc(body + pos + 2, cap);
+	le16enc(body + 29, pos + 4 - 31);
+	int error = rpc(mount, 0x25, pos + 4, &len);
+	if (error)
+		return error;
+	if (len > sizeof(result->data))
 		return EOVERFLOW;
-	memcpy(r->data, b, len);
-	r->rap = 1;
+	memcpy(result->data, body, len);
+	result->rap = 1;
 	*used = len;
 	return 0;
 }
 
 static int
-share_enum(
-    struct xmount *m, uint32_t resume, struct xs_result *r, unsigned *used)
+enumerate_srvsvc(struct xmount *mount, uint32_t resume,
+    struct xs_result *result, unsigned *used)
 {
 	/* DCE/RPC bind to srvsvc v3, transfer syntax NDR32 v2. */
 	static const uint8_t bind_pdu[72] = { 5, 0, 11, 3, 16, 0, 0, 0, 72, 0,
@@ -127,26 +132,30 @@ share_enum(
 	le32enc(call + 48, 65536);
 	le32enc(call + 52, 0x20004);
 	le32enc(call + 56, resume);
-	uint8_t *out = r->data;
-	bool old = !m->dialect;
-	struct xhandle h;
+	uint8_t *out = result->data;
+	bool legacy = !mount->dialect;
+	struct xhandle pipe_handle;
 	unsigned len;
-	int n = x_open(m->body, old, old ? "\\srvsvc" : "srvsvc", 0x12019f, 1);
-	int e = rpc(m, old ? 0xa2 : 5, n, &len);
+	int request_bytes = x_open(
+	    mount->body, legacy, legacy ? "\\srvsvc" : "srvsvc", 0x12019f, 1);
+	int error = rpc(mount, legacy ? 0xa2 : 5, request_bytes, &len);
 	/* Only an unavailable pipe allows fallback. Never retry a denial,
 	 * a transport failure or a continuation page via another protocol. */
-	if (old && !resume && !m->dead &&
-	    (e == ENOENT || e == EOPNOTSUPP ||
-		(e == EIO &&
-		    (m->status == 0xc00000ac || m->status == 0xc0000010))))
-		return rap_enum(m, r, used);
-	if (!e)
-		e = x_opened(m->body, len, old, &h);
-	if (!e)
-		e = pipe_call(m, &h, bind_pdu, sizeof(bind_pdu), out, used);
-	if (!e)
-		e = pipe_call(m, &h, call, sizeof(call), out, used);
-	return e;
+	if (legacy && !resume && !mount->dead &&
+	    (error == ENOENT || error == EOPNOTSUPP ||
+		(error == EIO &&
+		    (mount->status == 0xc00000ac ||
+			mount->status == 0xc0000010))))
+		return enumerate_rap(mount, result, used);
+	if (!error)
+		error = x_opened(mount->body, len, legacy, &pipe_handle);
+	if (!error)
+		error = pipe_call(
+		    mount, &pipe_handle, bind_pdu, sizeof(bind_pdu), out, used);
+	if (!error)
+		error = pipe_call(
+		    mount, &pipe_handle, call, sizeof(call), out, used);
+	return error;
 }
 
 static int
@@ -154,96 +163,106 @@ discovery_sysctl(SYSCTL_HANDLER_ARGS)
 {
 	if (!req->newptr)
 		return ENOENT;
-	int e = priv_check(curthread, PRIV_VFS_MOUNT);
-	if (e)
-		return e;
+	int error = priv_check(curthread, PRIV_VFS_MOUNT);
+	if (error)
+		return error;
 	if (req->newlen != sizeof(struct xs_query) || !req->oldptr)
 		return EINVAL;
-	struct xs_query *q = malloc(sizeof(*q), M_SMBX, M_WAITOK | M_ZERO);
-	struct xs_bootstrap *b = &q->config;
-	e = SYSCTL_IN(req, q, sizeof(*q));
-	if (e)
+	struct xs_query *query =
+	    malloc(sizeof(*query), M_SMBX, M_WAITOK | M_ZERO);
+	struct xs_bootstrap *config = &query->config;
+	error = SYSCTL_IN(req, query, sizeof(*query));
+	if (error)
 		goto done;
-	if (!((b->peer[1] == AF_INET &&
-		  b->peer[0] == sizeof(struct sockaddr_in)) ||
-		(b->peer[1] == AF_INET6 &&
-		    b->peer[0] == sizeof(struct sockaddr_in6))) ||
-	    !b->identity[0] || b->identity[254] || b->identity[255] ||
-	    !b->unc[0] || b->unc[sizeof(b->unc) - 1] || b->mode || b->leases ||
-	    b->protection > XS_SEAL || b->connections != 1 ||
-	    b->offer > X_ALL) {
-		e = EINVAL;
+	if (!((config->peer[1] == AF_INET &&
+		  config->peer[0] == sizeof(struct sockaddr_in)) ||
+		(config->peer[1] == AF_INET6 &&
+		    config->peer[0] == sizeof(struct sockaddr_in6))) ||
+	    !config->identity[0] || config->identity[254] ||
+	    config->identity[255] || !config->unc[0] ||
+	    config->unc[sizeof(config->unc) - 1] || config->mode ||
+	    config->leases || config->protection > XS_SEAL ||
+	    config->connections != 1 || config->offer > X_ALL) {
+		error = EINVAL;
 		goto done;
 	}
-	size_t size = strlen(b->unc);
-	if (q->enumerate > 3 || (q->enumerate == 3 && b->offer != 1) ||
-	    size < 5 ||
-	    (q->enumerate != 2 &&
-		(size < 8 || strcmp(b->unc + size - 5, "\\IPC$")))) {
-		e = EINVAL;
+	size_t size = strlen(config->unc);
+	if (query->enumerate > 3 ||
+	    (query->enumerate == 3 && config->offer != 1) || size < 5 ||
+	    (query->enumerate != 2 &&
+		(size < 8 || strcmp(config->unc + size - 5, "\\IPC$")))) {
+		error = EINVAL;
 		goto done;
 	}
 	mtx_lock(&policy_lock);
-	unsigned offer = allowed & b->offer;
+	unsigned offer = allowed & config->offer;
 	mtx_unlock(&policy_lock);
-	if (b->protection)
-		offer &= b->protection == XS_SEAL ? 0x38 : 0x3e;
+	if (config->protection)
+		offer &= config->protection == XS_SEAL ? 0x38 : 0x3e;
 	if (!offer) {
-		e = EACCES;
+		error = EACCES;
 		goto done;
 	}
-	struct xmount *m = new_lane();
-	m->recover->config = *b;
+	struct xmount *mount = new_lane();
+	mount->recover->config = *config;
 	bool retry;
 	/* Return operation failures in the private reply, so sysctl
 	 * copyout can carry the diagnostic even when login failed. */
-	struct xs_result *r = malloc(sizeof(*r), M_SMBX, M_WAITOK | M_ZERO);
+	struct xs_result *result =
+	    malloc(sizeof(*result), M_SMBX, M_WAITOK | M_ZERO);
 	unsigned used = 0;
-	e = connect_session(m, m->recover, offer, true, &retry, !q->enumerate);
-	if (!e) {
-		r->max_read = m->session.max_read;
-		r->max_write = m->session.max_write;
-		r->max_transact = m->session.max_transact;
-		r->dialect = m->dialect;
-		r->seal = m->session.seal;
-		r->limit = m->session.limit;
-		r->multi = m->session.multi;
-		r->leases = q->enumerate ? m->ahead_capable : m->session.leases;
-		r->persistent = m->session.persistent_cap;
-		if (q->enumerate)
-			xs_begin(&m->diag,
-			    q->enumerate == 2	  ? "CREATE.root" :
-				q->enumerate == 3 ? "RAP" :
-						    "SRVSVC");
-		if (q->enumerate == 2) {
+	error = connect_session(
+	    mount, mount->recover, offer, true, &retry, !query->enumerate);
+	if (!error) {
+		result->max_read = mount->session.max_read;
+		result->max_write = mount->session.max_write;
+		result->max_transact = mount->session.max_transact;
+		result->dialect = mount->dialect;
+		result->seal = mount->session.seal;
+		result->limit = mount->session.limit;
+		result->multi = mount->session.multi;
+		result->leases = query->enumerate ? mount->ahead_capable :
+						    mount->session.leases;
+		result->persistent = mount->session.persistent_cap;
+		if (query->enumerate)
+			xs_begin(&mount->diag,
+			    query->enumerate == 2     ? "CREATE.root" :
+				query->enumerate == 3 ? "RAP" :
+							"SRVSVC");
+		if (query->enumerate == 2) {
 			/* Open the existing root for FILE_LIST_DIRECTORY only.
 			 */
-			bool old = !m->dialect;
+			bool legacy = !mount->dialect;
 			unsigned len;
-			int n = x_open(m->body, old, "", 1, 1);
+			int request_bytes =
+			    x_open(mount->body, legacy, "", 1, 1);
 			struct xhandle root;
-			e = rpc(m, old ? 0xa2 : 5, n, &len);
-			if (!e)
-				e = x_opened(m->body, len, old, &root);
-		} else if (q->enumerate == 1)
-			e = share_enum(m, q->resume, r, &used);
-		else if (q->enumerate == 3)
-			e = rap_enum(m, r, &used);
+			error =
+			    rpc(mount, legacy ? 0xa2 : 5, request_bytes, &len);
+			if (!error)
+				error =
+				    x_opened(mount->body, len, legacy, &root);
+		} else if (query->enumerate == 1)
+			error = enumerate_srvsvc(
+			    mount, query->resume, result, &used);
+		else if (query->enumerate == 3)
+			error = enumerate_rap(mount, result, &used);
 	}
-	r->error = e;
-	r->status = m->diag.status;
-	r->present = m->diag.present;
-	r->unverified = m->diag.unverified;
-	strlcpy(r->stage, m->diag.stage ? m->diag.stage : "CONNECT",
-	    sizeof(r->stage));
-	e = SYSCTL_OUT(
-	    req, r, offsetof(struct xs_result, data) + (r->error ? 0 : used));
-	free(r, M_SMBX);
-	release_mount(m);
+	result->error = error;
+	result->status = mount->diag.status;
+	result->present = mount->diag.present;
+	result->unverified = mount->diag.unverified;
+	strlcpy(result->stage,
+	    mount->diag.stage ? mount->diag.stage : "CONNECT",
+	    sizeof(result->stage));
+	error = SYSCTL_OUT(req, result,
+	    offsetof(struct xs_result, data) + (result->error ? 0 : used));
+	free(result, M_SMBX);
+	release_mount(mount);
 done:
-	explicit_bzero(q, sizeof(*q));
-	free(q, M_SMBX);
-	return e;
+	explicit_bzero(query, sizeof(*query));
+	free(query, M_SMBX);
+	return error;
 }
 
 SYSCTL_PROC(_vfs_smbxfs, OID_AUTO, discovery116,

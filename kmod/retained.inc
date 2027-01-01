@@ -11,7 +11,7 @@ XS_STAT(attr_hits, "Attribute hits on retained handles");
  * reader borrows it. The last reader comes back here to perform the CLOSE.
  */
 static void
-forget_handle(struct xmount *m, struct xnode *node)
+forget_handle(struct xmount *mount, struct xnode *node)
 {
 	if (!node || !node->keep)
 		return;
@@ -21,7 +21,7 @@ forget_handle(struct xmount *m, struct xnode *node)
 	}
 	node->keep = false;
 	node->discard = false;
-	(void)remote_close(m, &node->kept);
+	(void)remote_close(mount, &node->kept);
 }
 
 /*
@@ -30,7 +30,7 @@ forget_handle(struct xmount *m, struct xnode *node)
  * ECHO failure or a changed epoch forces a miss.
  */
 static bool
-fresh(struct xmount *m, struct xnode *node)
+retained_handle_valid(struct xmount *mount, struct xnode *node)
 {
 	unsigned len;
 	if (!node->keep || node->discard ||
@@ -39,6 +39,6 @@ fresh(struct xmount *m, struct xnode *node)
 	/* Drain earlier notifications before reusing a READ lease. A break
 	 * invalidates all retained entries on this connection conservatively.
 	 */
-	return !rpc(m, X_VALIDATE, 4, &len) &&
-	    node->epoch == atomic_load_acq_int(&m->mux->epoch);
+	return !rpc(mount, X_VALIDATE, 4, &len) &&
+	    node->epoch == atomic_load_acq_int(&mount->mux->epoch);
 }

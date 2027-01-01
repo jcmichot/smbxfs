@@ -91,20 +91,27 @@ struct xhandle {
  * and policy changes use positive errno values. x_granted returns a predicate,
  * so an unrecognized lease is a cache miss.
  */
-int x_parse(const char *, unsigned *);
-void x_format(unsigned, char *);
-int x_change(unsigned *, unsigned, const unsigned *);
-int x_open(uint8_t *, int, const char *, unsigned, unsigned);
-int x_opened(const uint8_t *, size_t, int, struct xhandle *);
-int x_io(uint8_t *, int, const struct xhandle *, int, uint64_t, unsigned);
-int x_done(const uint8_t *, size_t, int, int, unsigned, unsigned *);
-int x_close(uint8_t *, int, const struct xhandle *);
+/* Dialect policy. active contains one mount count per dialect. */
+int x_parse(const char *input, unsigned *mask);
+void x_format(unsigned mask, char *output);
+int x_change(unsigned *current, unsigned requested, const unsigned *active);
+
+/* All body pointers exclude the transport and SMB headers. */
+int x_open(uint8_t *body, int legacy, const char *path, unsigned access,
+    unsigned disposition);
+int x_opened(const uint8_t *body, size_t body_size, int legacy,
+    struct xhandle *handle);
+int x_io(uint8_t *body, int legacy, const struct xhandle *handle, int writing,
+    uint64_t offset, unsigned count);
+int x_done(const uint8_t *body, size_t body_size, int legacy, int writing,
+    unsigned requested, unsigned *start);
+int x_close(uint8_t *body, int legacy, const struct xhandle *handle);
 
 /*
  * Internal request for a cache validation barrier. rpc() sends an SMB2 ECHO in
  * its place.
  */
 #define X_VALIDATE 0xfc
-int x_lease(uint8_t *, int, const uint8_t *);
-int x_granted(const uint8_t *, size_t, const uint8_t *);
-int x_utf16(uint8_t *, const unsigned char *);
+int x_lease(uint8_t *body, int body_size, const uint8_t *key);
+int x_granted(const uint8_t *body, size_t body_size, const uint8_t *key);
+int x_utf16(uint8_t *dst, const unsigned char *input);
