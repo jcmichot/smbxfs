@@ -110,7 +110,7 @@ For a manual mount via
 .Pa /etc/fstab
 use an entry like
 .Bd -literal -offset indent
-//user@nas/share /mnt/nas smbxfs rw,noauto,mountprog=/usr/local/bin/mount_smbxfs 0 0
+//user@nas/share /mnt/nas smbxfs rw,noauto,mountprog=/usr/local/sbin/mount_smbxfs 0 0
 .Ed
 .Pp
 The utility accepts the following options.
@@ -321,7 +321,7 @@ mount_smbxfs -r -o readahead_kib=512,readahead_depth=3 //user@nas/share /mnt
 .Pp
 Use the base mount utility with an explicit helper.
 .Bd -literal -offset indent
-/sbin/mount -t smbxfs -o mountprog=/usr/local/bin/mount_smbxfs //lab@server/share /mnt
+/sbin/mount -t smbxfs -o mountprog=/usr/local/sbin/mount_smbxfs //lab@server/share /mnt
 .Ed
 .Pp
 Load the installed module and mount a test share with the default

@@ -45,7 +45,8 @@ removes build products.
 
 Run `make install` as root to install the matching module in
 `/boot/kernel/smbxfs.ko`, the helper, `smbxutil` and `smbxfs-trace` in
-`/usr/local/bin`, and all three man pages in `/usr/local/share/man`.
+`/usr/local/sbin`, and all three man pages in `/usr/local/share/man`.
+When upgrading from the old layout, update `mountprog=` in `/etc/fstab` and any absolute paths in scripts. Check `command -v mount_smbxfs` for stale copies.
 Use `make install DESTDIR=/tmp/stage` for packaging. With matching artifacts already built, use
 `make -DNO_BUILD install` to skip compilation. Installation does
 not reload the kernel module. Unmount all shares and unload any older
@@ -626,7 +627,7 @@ The stock /sbin/mount on the two tested releases did not dispatch the
 new filesystem to its helper automatically. Without changing PATH use
 
 ~~~sh
-/sbin/mount -t smbxfs -o mountprog=/usr/local/bin/mount_smbxfs,public //lab@server/share /mnt/smbtest
+/sbin/mount -t smbxfs -o mountprog=/usr/local/sbin/mount_smbxfs,public //lab@server/share /mnt/smbtest
 ~~~
 
 Use the installed helper's absolute location for a custom prefix.

@@ -104,11 +104,11 @@ install:
 
 # Also usable by packaging tools after a separate build.
 install-files:
-	${INSTALL} -d -m 755 ${DESTDIR}${KMODDIR} ${DESTDIR}${PREFIX}/bin \
+	${INSTALL} -d -m 755 ${DESTDIR}${KMODDIR} ${DESTDIR}${PREFIX}/sbin \
 	    ${DESTDIR}${PREFIX}/libexec/smbxfs ${DESTDIR}${MANDIR}/man4 \
 	    ${DESTDIR}${MANDIR}/man8
 	${INSTALL} -m 555 kmod/smbxfs.ko ${DESTDIR}${KMODDIR}/
-	${INSTALL} -m 555 tools/smbxutil tools/mount_smbxfs tools/smbxfs-trace ${DESTDIR}${PREFIX}/bin/
+	${INSTALL} -m 555 tools/smbxutil tools/mount_smbxfs tools/smbxfs-trace ${DESTDIR}${PREFIX}/sbin/
 	${INSTALL} -m 555 tools/mount ${DESTDIR}${PREFIX}/libexec/smbxfs/
 	${INSTALL} -m 444 docs/smbxfs.4 ${DESTDIR}${MANDIR}/man4/
 	${INSTALL} -m 444 docs/smbxutil.8 docs/mount_smbxfs.8 ${DESTDIR}${MANDIR}/man8/

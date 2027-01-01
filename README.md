@@ -30,7 +30,8 @@ mkdir -p /smb
 ```
 
 Installation places the module in `/boot/kernel`, the helper, `smbxutil` and trace tool
-in `/usr/local/bin`, and the manuals in `/usr/local/share/man`.
+in `/usr/local/sbin`, and the manuals in `/usr/local/share/man`.
+When upgrading from the old layout, update `mountprog=` in `/etc/fstab` and any absolute paths in scripts. Check `command -v mount_smbxfs` for stale copies.
 When upgrading, unmount all SMBxFS shares and unload the previous module
 before loading the new one. Installation alone does not reload it.
 
@@ -99,7 +100,7 @@ To reproduce the former private defaults exactly, specify
 Add one line to `/etc/fstab` and adjust the helper path for a custom prefix.
 
 ```fstab
-//user@nas/share /mnt/nas smbxfs rw,noauto,mountprog=/usr/local/bin/mount_smbxfs 0 0
+//user@nas/share /mnt/nas smbxfs rw,noauto,mountprog=/usr/local/sbin/mount_smbxfs 0 0
 ```
 
 Run `mount /mnt/nas` as root. FreeBSD uses `mountprog` to invoke the
@@ -126,7 +127,7 @@ umount /smb
 The same mount using FreeBSD's `mount` command with an explicit helper:
 
 ```sh
-/sbin/mount -t smbxfs -o mountprog=/usr/local/bin/mount_smbxfs,ro,vers=3.1.1,seal //alice@nas.example.org/backups /smb
+/sbin/mount -t smbxfs -o mountprog=/usr/local/sbin/mount_smbxfs,ro,vers=3.1.1,seal //alice@nas.example.org/backups /smb
 ```
 
 For the short `mount -t smbxfs` syntax, see the [optional wrapper](docs/smbxfs.md#short-mount-syntax).

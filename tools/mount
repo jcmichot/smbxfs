@@ -4,6 +4,6 @@
 # Never replace /sbin/mount. Forward unrelated requests unchanged.
 if [ "${1-}" = -t ] && [ "${2-}" = smbxfs ]; then
     shift 2
-    exec /usr/local/bin/mount_smbxfs "$@"
+    exec /usr/local/sbin/mount_smbxfs "$@"
 fi
 exec /sbin/mount "$@"
